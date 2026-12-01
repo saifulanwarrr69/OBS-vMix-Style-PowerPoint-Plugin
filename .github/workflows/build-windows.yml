@@ -17,7 +17,12 @@ jobs:
       - name: 1. Checkout Source Code
         uses: actions/checkout@v4
 
-      - name: 2. Install Qt6
+      - name: 2. Setup MSVC & Windows SDK (Auto-detect VS)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 3. Install Qt6
         uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
@@ -25,7 +30,7 @@ jobs:
           target: 'desktop'
           arch: 'win64_msvc2019_64'
 
-      - name: 3. Download & Extract OBS Studio SDK
+      - name: 4. Download & Extract OBS Studio SDK
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "C:\obs-sdk"
@@ -37,31 +42,46 @@ jobs:
           Invoke-WebRequest -Uri $srcUrl -OutFile "C:\obs-sdk\obs-src.zip"
           Expand-Archive -Path "C:\obs-sdk\obs-src.zip" -DestinationPath "C:\obs-sdk\obs-src" -Force
 
-      - name: 4. Configure & Build Plugin DLL
-        shell: cmd
+      - name: 5. Generate .lib & Build Plugin DLL
+        shell: pwsh
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          powershell -Command "foreach ($dll in @('obs', 'obs-frontend-api')) { $dllPath = 'C:\obs-sdk\obs-bin\bin\64bit\' + $dll + '.dll'; dumpbin /exports $dllPath | Select-String -Pattern '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)' | ForEach-Object { $_.Matches.Groups[1].Value } | Out-File ('C:\obs-sdk\obs-bin\bin\64bit\' + $dll + '.def') -Encoding ASCII; 'EXPORTS`n' + (Get-Content ('C:\obs-sdk\obs-bin\bin\64bit\' + $dll + '.def') -Raw) | Set-Content ('C:\obs-sdk\obs-bin\bin\64bit\' + $dll + '.def') -Encoding ASCII; lib /def:('C:\obs-sdk\obs-bin\bin\64bit\' + $dll + '.def') /out:('C:\obs-sdk\obs-bin\bin\64bit\' + $dll + '.lib') /machine:x64 }"
-          cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="%Qt6_DIR%" -DOBS_SRC_DIR="C:\obs-sdk\obs-src\obs-studio-${{ env.OBS_VERSION }}" -DOBS_BIN_DIR="C:\obs-sdk\obs-bin"
-          cmake --build build --config Release
+          $obsBinDir = "C:\obs-sdk\obs-bin"
+          $obsSrcDir = "C:\obs-sdk\obs-src\obs-studio-${{ env.OBS_VERSION }}"
 
-      - name: 5. Package Standalone ZIP
+          foreach ($dll in @("obs", "obs-frontend-api")) {
+              $dllPath = "$obsBinDir\bin\64bit\$dll.dll"
+              $defPath = "$obsBinDir\bin\64bit\$dll.def"
+              $libPath = "$obsBinDir\bin\64bit\$dll.lib"
+              
+              $exports = dumpbin /exports $dllPath | Select-String -Pattern "^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)" | ForEach-Object { $_.Matches.Groups[1].Value }
+              @("EXPORTS") + $exports | Out-File -FilePath $defPath -Encoding ASCII
+              lib /def:$defPath /out:$libPath /machine:x64
+          }
+
+          cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
+            -DOBS_SRC_DIR="$obsSrcDir" `
+            -DOBS_BIN_DIR="$obsBinDir"
+
+          cmake --build build
+
+      - name: 6. Package Standalone ZIP
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist\obs-plugins\64bit"
-          Copy-Item "build\Release\obs-vmix-ppt.dll" -Destination "dist\obs-plugins\64bit\"
+          Copy-Item "build\obs-vmix-ppt.dll" -Destination "dist\obs-plugins\64bit\"
           Compress-Archive -Path "dist\*" -DestinationPath "obs-vmix-ppt-windows-x64.zip" -Force
 
-      - name: 6. Build Windows Installer (.exe)
+      - name: 7. Build Windows Installer (.exe)
         shell: pwsh
         run: |
           iscc "installer\setup.iss"
 
-      - name: 7. Upload Hasil Build
+      - name: 8. Upload Hasil Build
         uses: actions/upload-artifact@v4
         with:
           name: OBS-vMix-PPT-Plugin-Windows
           path: |
-            build/Release/obs-vmix-ppt.dll
+            build/obs-vmix-ppt.dll
             obs-vmix-ppt-windows-x64.zip
             installer/Output/obs-vmix-ppt-installer.exe
