@@ -12,7 +12,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DirExistsWarning=no
 
 [Files]
-Source: "..\build\Release\obs-vmix-ppt.dll"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
+Source: "..\build\obs-vmix-ppt.dll"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
 
 [Messages]
 WelcomeLabel2=Installer ini akan memasang plugin PowerPoint (vMix Style) ke dalam folder OBS Studio Anda secara otomatis.%n%nPastikan OBS Studio dalam keadaan tertutup sebelum melanjutkan.
