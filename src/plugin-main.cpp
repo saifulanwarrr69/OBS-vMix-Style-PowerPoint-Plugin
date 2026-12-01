@@ -16,13 +16,11 @@
 #include <QApplication>
 
 #include <windows.h>
-#include <comdef.h>
+#include <oleauto.h>
 #include <string>
 #include <vector>
 #include <filesystem>
 #include <mutex>
-
-#import "libid:91493440-5A91-11CF-8700-00AA0060263B" rename("RGB", "MSORGB") auto_rename
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
@@ -75,12 +73,47 @@ struct ppt_source_data {
     std::mutex mtx;
 };
 
+// Helper COM Late-Binding (IDispatch) tanpa membutuhkan Office saat compile
+static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOLESTR ptName, int cArgs...) {
+    if (!pDisp) return E_INVALIDARG;
+    va_list marker;
+    va_start(marker, cArgs);
+
+    DISPPARAMS dp = { NULL, NULL, 0, 0 };
+    DISPID dispidNamed = DISPID_PROPERTYPUT;
+    DISPID dispID;
+
+    HRESULT hr = pDisp->GetIDsOfNames(IID_NULL, (LPOLESTR*)&ptName, 1, LOCALE_USER_DEFAULT, &dispID);
+    if (FAILED(hr)) {
+        va_end(marker);
+        return hr;
+    }
+
+    VARIANT* pArgs = new VARIANT[cArgs + 1];
+    for (int i = 0; i < cArgs; i++) {
+        pArgs[i] = va_arg(marker, VARIANT);
+    }
+
+    dp.cArgs = cArgs;
+    dp.rgvarg = pArgs;
+
+    if (autoType & DISPATCH_PROPERTYPUT) {
+        dp.cNamedArgs = 1;
+        dp.rgdispidNamedArgs = &dispidNamed;
+    }
+
+    hr = pDisp->Invoke(dispID, IID_NULL, LOCALE_SYSTEM_DEFAULT, autoType, &dp, pvResult, NULL, NULL);
+    delete[] pArgs;
+    va_end(marker);
+    return hr;
+}
+
 static std::vector<std::string> ExportPptToPng(const std::string& utf8PptPath) {
     std::vector<std::string> results;
     if (utf8PptPath.empty() || !fs::exists(utf8PptPath)) return results;
 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8PptPath.c_str(), -1, NULL, 0);
-    std::wstring wPptPath(wlen, 0);
+    std::wstring wPptPath(wlen - 1, 0);
     MultiByteToWideChar(CP_UTF8, 0, utf8PptPath.c_str(), -1, &wPptPath[0], wlen);
 
     wchar_t tempPath[MAX_PATH];
@@ -89,30 +122,76 @@ static std::vector<std::string> ExportPptToPng(const std::string& utf8PptPath) {
     fs::create_directories(outDir);
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    try {
-        PowerPoint::_ApplicationPtr pApp;
-        if (SUCCEEDED(pApp.CreateInstance(__uuidof(PowerPoint::Application)))) {
-            PowerPoint::_PresentationPtr pPres = pApp->Presentations->Open(
-                wPptPath.c_str(), Office::msoTrue, Office::msoFalse, Office::msoFalse
-            );
 
-            int count = pPres->Slides->Count;
-            pPres->Export(outDir.c_str(), L"PNG", 1920, 1080);
+    CLSID clsid;
+    IDispatch* pApp = nullptr;
+    if (SUCCEEDED(CLSIDFromProgID(L"PowerPoint.Application", &clsid)) &&
+        SUCCEEDED(CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER, IID_IDispatch, (void**)&pApp))) {
 
-            for (int i = 1; i <= count; ++i) {
-                std::wstring wImg = outDir + L"\Slide" + std::to_wstring(i) + L".PNG";
-                int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
-                std::string uImg(ulen - 1, 0);
-                WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
-                results.push_back(uImg);
+        VARIANT vPresSet;
+        VariantInit(&vPresSet);
+        if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vPresSet, pApp, L"Presentations", 0)) && vPresSet.pdispVal) {
+            IDispatch* pPresSet = vPresSet.pdispVal;
+
+            // Open(FileName, ReadOnly=msoTrue(-1), Untitled=msoFalse(0), WithWindow=msoFalse(0))
+            // Urutan argumen IDispatch terbalik dari kanan ke kiri
+            VARIANT argWithWindow, argUntitled, argReadOnly, argFileName, vPres;
+            VariantInit(&argWithWindow); argWithWindow.vt = VT_I4; argWithWindow.lVal = 0;
+            VariantInit(&argUntitled);   argUntitled.vt = VT_I4;   argUntitled.lVal = 0;
+            VariantInit(&argReadOnly);   argReadOnly.vt = VT_I4;   argReadOnly.lVal = -1;
+            VariantInit(&argFileName);   argFileName.vt = VT_BSTR; argFileName.bstrVal = SysAllocString(wPptPath.c_str());
+            VariantInit(&vPres);
+
+            if (SUCCEEDED(AutoWrap(DISPATCH_METHOD, &vPres, pPresSet, L"Open", 4, argWithWindow, argUntitled, argReadOnly, argFileName)) && vPres.pdispVal) {
+                IDispatch* pPres = vPres.pdispVal;
+
+                // Ambil jumlah slide: Slides.Count
+                int count = 0;
+                VARIANT vSlides;
+                VariantInit(&vSlides);
+                if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vSlides, pPres, L"Slides", 0)) && vSlides.pdispVal) {
+                    VARIANT vCount;
+                    VariantInit(&vCount);
+                    if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCount, vSlides.pdispVal, L"Count", 0))) {
+                        count = vCount.lVal;
+                    }
+                    vSlides.pdispVal->Release();
+                }
+
+                // Export(Path, FilterName="PNG", ScaleWidth=1920, ScaleHeight=1080)
+                VARIANT argHeight, argWidth, argFilter, argPath;
+                VariantInit(&argHeight); argHeight.vt = VT_I4;   argHeight.lVal = 1080;
+                VariantInit(&argWidth);  argWidth.vt = VT_I4;    argWidth.lVal = 1920;
+                VariantInit(&argFilter); argFilter.vt = VT_BSTR; argFilter.bstrVal = SysAllocString(L"PNG");
+                VariantInit(&argPath);   argPath.vt = VT_BSTR;   argPath.bstrVal = SysAllocString(outDir.c_str());
+
+                AutoWrap(DISPATCH_METHOD, NULL, pPres, L"Export", 4, argHeight, argWidth, argFilter, argPath);
+
+                SysFreeString(argFilter.bstrVal);
+                SysFreeString(argPath.bstrVal);
+
+                for (int i = 1; i <= count; ++i) {
+                    std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(i) + L".PNG";
+                    int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
+                    std::string uImg(ulen - 1, 0);
+                    WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
+                    results.push_back(uImg);
+                }
+
+                AutoWrap(DISPATCH_METHOD, NULL, pPres, L"Close", 0);
+                pPres->Release();
             }
 
-            pPres->Close();
-            pApp->Quit();
+            SysFreeString(argFileName.bstrVal);
+            pPresSet->Release();
         }
-    } catch (...) {
-        blog(LOG_ERROR, "[obs-vmix-ppt] Gagal membuka PowerPoint.");
+
+        AutoWrap(DISPATCH_METHOD, NULL, pApp, L"Quit", 0);
+        pApp->Release();
+    } else {
+        blog(LOG_ERROR, "[obs-vmix-ppt] Gagal membuka PowerPoint. Pastikan MS PowerPoint terinstal.");
     }
+
     CoUninitialize();
     return results;
 }
