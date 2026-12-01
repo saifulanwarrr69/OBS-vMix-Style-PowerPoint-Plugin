@@ -77,4 +77,11 @@ If the plugin still fails to load or export slides after following the steps abo
 
 If you find this plugin helpful for your broadcasts or events and would like to support future updates, feel free to buy me a coffee or donate:
 
-[![Donate](https://img.shields.io/badge/Donate-Support%20This%20Project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://link-donasi-anda.com)
+* **International Supporters (PayPal / Card):**
+
+  [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20on%20Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/saifulanwar94)
+
+
+* **Indonesian Supporters (QRIS / GoPay / OVO / DANA / Bank Transfer):**
+
+  [![Saweria](https://img.shields.io/badge/Saweria-Donasi%20via%20Saweria-FAAD14?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://saweria.co/saifulanwarrr94)
