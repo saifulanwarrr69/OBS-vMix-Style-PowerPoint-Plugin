@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <algorithm>
 #include <mutex>
 
 OBS_DECLARE_MODULE()
@@ -59,6 +60,7 @@ public:
     PptControllerDock(QWidget* parent = nullptr);
     void loadThumbnails(const std::vector<std::string>& imagePaths);
     void setSelectedIndex(int index);
+    void setStatusText(const QString& text);
 };
 
 static PptControllerDock* g_dock = nullptr;
@@ -73,7 +75,6 @@ struct ppt_source_data {
     std::mutex mtx;
 };
 
-// Helper COM Late-Binding (IDispatch) tanpa membutuhkan Office saat compile
 static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOLESTR ptName, int cArgs...) {
     if (!pDisp) return E_INVALIDARG;
     va_list marker;
@@ -108,91 +109,133 @@ static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOL
     return hr;
 }
 
-static std::vector<std::string> ExportPptToPng(const std::string& utf8PptPath) {
+static std::vector<std::string> ExportPptToPng(const std::string& utf8PptPath, std::string& outError) {
     std::vector<std::string> results;
-    if (utf8PptPath.empty() || !fs::exists(utf8PptPath)) return results;
+    if (utf8PptPath.empty()) {
+        outError = "Path file kosong.";
+        return results;
+    }
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8PptPath.c_str(), -1, NULL, 0);
+    // Konversi '/' dari OBS menjadi '\' agar dikenali Microsoft PowerPoint COM
+    std::string winPathStr = utf8PptPath;
+    std::replace(winPathStr.begin(), winPathStr.end(), '/', '\\');
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, NULL, 0);
     std::wstring wPptPath(wlen - 1, 0);
-    MultiByteToWideChar(CP_UTF8, 0, utf8PptPath.c_str(), -1, &wPptPath[0], wlen);
+    MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, &wPptPath[0], wlen);
+
+    if (!fs::exists(fs::path(wPptPath))) {
+        outError = "File tidak ditemukan di disk.";
+        return results;
+    }
 
     wchar_t tempPath[MAX_PATH];
     GetTempPathW(MAX_PATH, tempPath);
     std::wstring outDir = std::wstring(tempPath) + L"obs_vmix_ppt_" + std::to_wstring(GetTickCount64());
     fs::create_directories(outDir);
 
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     CLSID clsid;
     IDispatch* pApp = nullptr;
-    if (SUCCEEDED(CLSIDFromProgID(L"PowerPoint.Application", &clsid)) &&
-        SUCCEEDED(CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER, IID_IDispatch, (void**)&pApp))) {
-
-        VARIANT vPresSet;
-        VariantInit(&vPresSet);
-        if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vPresSet, pApp, L"Presentations", 0)) && vPresSet.pdispVal) {
-            IDispatch* pPresSet = vPresSet.pdispVal;
-
-            // Open(FileName, ReadOnly=msoTrue(-1), Untitled=msoFalse(0), WithWindow=msoFalse(0))
-            // Urutan argumen IDispatch terbalik dari kanan ke kiri
-            VARIANT argWithWindow, argUntitled, argReadOnly, argFileName, vPres;
-            VariantInit(&argWithWindow); argWithWindow.vt = VT_I4; argWithWindow.lVal = 0;
-            VariantInit(&argUntitled);   argUntitled.vt = VT_I4;   argUntitled.lVal = 0;
-            VariantInit(&argReadOnly);   argReadOnly.vt = VT_I4;   argReadOnly.lVal = -1;
-            VariantInit(&argFileName);   argFileName.vt = VT_BSTR; argFileName.bstrVal = SysAllocString(wPptPath.c_str());
-            VariantInit(&vPres);
-
-            if (SUCCEEDED(AutoWrap(DISPATCH_METHOD, &vPres, pPresSet, L"Open", 4, argWithWindow, argUntitled, argReadOnly, argFileName)) && vPres.pdispVal) {
-                IDispatch* pPres = vPres.pdispVal;
-
-                // Ambil jumlah slide: Slides.Count
-                int count = 0;
-                VARIANT vSlides;
-                VariantInit(&vSlides);
-                if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vSlides, pPres, L"Slides", 0)) && vSlides.pdispVal) {
-                    VARIANT vCount;
-                    VariantInit(&vCount);
-                    if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCount, vSlides.pdispVal, L"Count", 0))) {
-                        count = vCount.lVal;
-                    }
-                    vSlides.pdispVal->Release();
-                }
-
-                // Export(Path, FilterName="PNG", ScaleWidth=1920, ScaleHeight=1080)
-                VARIANT argHeight, argWidth, argFilter, argPath;
-                VariantInit(&argHeight); argHeight.vt = VT_I4;   argHeight.lVal = 1080;
-                VariantInit(&argWidth);  argWidth.vt = VT_I4;    argWidth.lVal = 1920;
-                VariantInit(&argFilter); argFilter.vt = VT_BSTR; argFilter.bstrVal = SysAllocString(L"PNG");
-                VariantInit(&argPath);   argPath.vt = VT_BSTR;   argPath.bstrVal = SysAllocString(outDir.c_str());
-
-                AutoWrap(DISPATCH_METHOD, NULL, pPres, L"Export", 4, argHeight, argWidth, argFilter, argPath);
-
-                SysFreeString(argFilter.bstrVal);
-                SysFreeString(argPath.bstrVal);
-
-                for (int i = 1; i <= count; ++i) {
-                    std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(i) + L".PNG";
-                    int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
-                    std::string uImg(ulen - 1, 0);
-                    WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
-                    results.push_back(uImg);
-                }
-
-                AutoWrap(DISPATCH_METHOD, NULL, pPres, L"Close", 0);
-                pPres->Release();
-            }
-
-            SysFreeString(argFileName.bstrVal);
-            pPresSet->Release();
-        }
-
-        AutoWrap(DISPATCH_METHOD, NULL, pApp, L"Quit", 0);
-        pApp->Release();
-    } else {
-        blog(LOG_ERROR, "[obs-vmix-ppt] Gagal membuka PowerPoint. Pastikan MS PowerPoint terinstal.");
+    HRESULT hr = CLSIDFromProgID(L"PowerPoint.Application", &clsid);
+    if (FAILED(hr)) {
+        outError = "ProgID PowerPoint.Application tidak ditemukan di Windows.";
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        return results;
     }
 
-    CoUninitialize();
+    hr = CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER, IID_IDispatch, (void**)&pApp);
+    if (FAILED(hr) || !pApp) {
+        outError = "Gagal menjalankan proses PowerPoint (Kode: " + std::to_string(hr) + ").";
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        return results;
+    }
+
+    // Set Visible = msoTrue (-1) & WindowState = ppWindowMinimized (2) agar kompatibel dengan Office 365/2021
+    VARIANT argVisible;
+    VariantInit(&argVisible);
+    argVisible.vt = VT_I4;
+    argVisible.lVal = -1;
+    AutoWrap(DISPATCH_PROPERTYPUT, NULL, pApp, L"Visible", 1, argVisible);
+
+    VARIANT argWinState;
+    VariantInit(&argWinState);
+    argWinState.vt = VT_I4;
+    argWinState.lVal = 2; // ppWindowMinimized
+    AutoWrap(DISPATCH_PROPERTYPUT, NULL, pApp, L"WindowState", 1, argWinState);
+
+    VARIANT vPresSet;
+    VariantInit(&vPresSet);
+    if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vPresSet, pApp, L"Presentations", 0)) && vPresSet.pdispVal) {
+        IDispatch* pPresSet = vPresSet.pdispVal;
+
+        // Open(FileName, ReadOnly=msoTrue(-1), Untitled=msoFalse(0), WithWindow=msoTrue(-1))
+        VARIANT argWithWindow, argUntitled, argReadOnly, argFileName, vPres;
+        VariantInit(&argWithWindow); argWithWindow.vt = VT_I4; argWithWindow.lVal = -1;
+        VariantInit(&argUntitled);   argUntitled.vt = VT_I4;   argUntitled.lVal = 0;
+        VariantInit(&argReadOnly);   argReadOnly.vt = VT_I4;   argReadOnly.lVal = -1;
+        VariantInit(&argFileName);   argFileName.vt = VT_BSTR; argFileName.bstrVal = SysAllocString(wPptPath.c_str());
+        VariantInit(&vPres);
+
+        hr = AutoWrap(DISPATCH_METHOD, &vPres, pPresSet, L"Open", 4, argWithWindow, argUntitled, argReadOnly, argFileName);
+        if (SUCCEEDED(hr) && vPres.pdispVal) {
+            IDispatch* pPres = vPres.pdispVal;
+
+            int count = 0;
+            VARIANT vSlides;
+            VariantInit(&vSlides);
+            if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vSlides, pPres, L"Slides", 0)) && vSlides.pdispVal) {
+                VARIANT vCount;
+                VariantInit(&vCount);
+                if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCount, vSlides.pdispVal, L"Count", 0))) {
+                    count = vCount.lVal;
+                }
+                vSlides.pdispVal->Release();
+            }
+
+            // Export(Path, FilterName="PNG", ScaleWidth=1920, ScaleHeight=1080)
+            VARIANT argHeight, argWidth, argFilter, argPath;
+            VariantInit(&argHeight); argHeight.vt = VT_I4;   argHeight.lVal = 1080;
+            VariantInit(&argWidth);  argWidth.vt = VT_I4;    argWidth.lVal = 1920;
+            VariantInit(&argFilter); argFilter.vt = VT_BSTR; argFilter.bstrVal = SysAllocString(L"PNG");
+            VariantInit(&argPath);   argPath.vt = VT_BSTR;   argPath.bstrVal = SysAllocString(outDir.c_str());
+
+            hr = AutoWrap(DISPATCH_METHOD, NULL, pPres, L"Export", 4, argHeight, argWidth, argFilter, argPath);
+
+            SysFreeString(argFilter.bstrVal);
+            SysFreeString(argPath.bstrVal);
+
+            if (SUCCEEDED(hr) && count > 0) {
+                for (int i = 1; i <= count; ++i) {
+                    std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(i) + L".PNG";
+                    if (fs::exists(fs::path(wImg))) {
+                        int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
+                        std::string uImg(ulen - 1, 0);
+                        WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
+                        results.push_back(uImg);
+                    }
+                }
+            } else {
+                outError = "Gagal mengekspor slide ke PNG (Kode: " + std::to_string(hr) + ").";
+            }
+
+            AutoWrap(DISPATCH_METHOD, NULL, pPres, L"Close", 0);
+            pPres->Release();
+        } else {
+            outError = "PowerPoint gagal membuka file (Kode: " + std::to_string(hr) + ").";
+        }
+
+        SysFreeString(argFileName.bstrVal);
+        pPresSet->Release();
+    } else {
+        outError = "Gagal mengakses koleksi Presentations.";
+    }
+
+    AutoWrap(DISPATCH_METHOD, NULL, pApp, L"Quit", 0);
+    pApp->Release();
+
+    if (SUCCEEDED(hrCom)) CoUninitialize();
     return results;
 }
 
@@ -281,6 +324,10 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT Control
     });
 }
 
+void PptControllerDock::setStatusText(const QString& text) {
+    statusLabel->setText(text);
+}
+
 void PptControllerDock::loadThumbnails(const std::vector<std::string>& imagePaths) {
     thumbnailList->clear();
     for (size_t i = 0; i < imagePaths.size(); ++i) {
@@ -312,8 +359,16 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
 
     if (file && *file && data->current_ppt_file != file) {
         data->current_ppt_file = file;
-        data->slide_paths = ExportPptToPng(file);
         g_activeSource = data;
+
+        if (g_dock) {
+            QMetaObject::invokeMethod(g_dock, []() {
+                g_dock->setStatusText("Mengekspor slide PowerPoint...");
+            }, Qt::QueuedConnection);
+        }
+
+        std::string errMsg;
+        data->slide_paths = ExportPptToPng(file, errMsg);
 
         if (!data->slide_paths.empty()) {
             ppt_load_slide_texture(data, 0);
@@ -321,6 +376,14 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
                 QMetaObject::invokeMethod(g_dock, [data]() {
                     g_dock->loadThumbnails(data->slide_paths);
                     g_dock->setSelectedIndex(0);
+                }, Qt::QueuedConnection);
+            }
+        } else {
+            blog(LOG_ERROR, "[obs-vmix-ppt] %s", errMsg.c_str());
+            if (g_dock) {
+                QString qErr = QString::fromStdString(errMsg);
+                QMetaObject::invokeMethod(g_dock, [qErr]() {
+                    g_dock->setStatusText("Error: " + qErr);
                 }, Qt::QueuedConnection);
             }
         }
