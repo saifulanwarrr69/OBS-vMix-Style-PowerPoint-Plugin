@@ -14,6 +14,7 @@
 #include <QImage>
 #include <QImageReader>
 #include <QApplication>
+#include <QKeyEvent>
 
 #include <windows.h>
 #include <oleauto.h>
@@ -38,19 +39,33 @@ static bool g_pointerEnabled = true;
 static std::atomic<bool> g_watcherRunning{false};
 static std::thread g_watcherThread;
 static std::atomic<uint64_t> g_loadGeneration{0};
+static std::atomic<uint64_t> g_lastNavTick{0};
 
 void ppt_next_slide();
 void ppt_prev_slide();
 void ppt_reload_current();
 
+static bool TriggerDebounceNav(bool isNext) {
+    uint64_t now = GetTickCount64();
+    uint64_t prev = g_lastNavTick.load();
+    if (now - prev < 80) return true; // cegah double-trigger antara hook & Qt event
+    g_lastNavTick.store(now);
+    if (isNext) {
+        QMetaObject::invokeMethod(qApp, []() { ppt_next_slide(); }, Qt::QueuedConnection);
+    } else {
+        QMetaObject::invokeMethod(qApp, []() { ppt_prev_slide(); }, Qt::QueuedConnection);
+    }
+    return true;
+}
+
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HC_ACTION && g_pointerEnabled && wParam == WM_KEYDOWN) {
+    if (nCode == HC_ACTION && g_pointerEnabled && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
         KBDLLHOOKSTRUCT* pKey = (KBDLLHOOKSTRUCT*)lParam;
         if (pKey->vkCode == VK_NEXT || pKey->vkCode == VK_RIGHT) {
-            QMetaObject::invokeMethod(qApp, []() { ppt_next_slide(); }, Qt::QueuedConnection);
+            TriggerDebounceNav(true);
             return 1;
         } else if (pKey->vkCode == VK_PRIOR || pKey->vkCode == VK_LEFT) {
-            QMetaObject::invokeMethod(qApp, []() { ppt_prev_slide(); }, Qt::QueuedConnection);
+            TriggerDebounceNav(false);
             return 1;
         }
     }
@@ -68,6 +83,7 @@ public:
     QPushButton* btnReload;
 
     PptControllerDock(QWidget* parent = nullptr);
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void clearThumbnails();
     void appendThumbnail(const std::string& imagePath, int index);
     void loadThumbnails(const std::vector<std::string>& imagePaths);
@@ -516,6 +532,7 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
     thumbnailList->setIconSize(QSize(144, 81));
     thumbnailList->setResizeMode(QListView::Adjust);
     thumbnailList->setSpacing(6);
+    thumbnailList->installEventFilter(this);
 
     QHBoxLayout* btnLayout = new QHBoxLayout();
     QPushButton* btnPrev = new QPushButton("Prev");
@@ -537,6 +554,21 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
     connect(btnReload, &QPushButton::clicked, []() { ppt_reload_current(); });
     connect(btnBlackout, &QPushButton::toggled, [](bool checked) { if (g_activeSource) g_activeSource->is_blackout = checked; });
     connect(btnPointer, &QPushButton::toggled, [this](bool checked) { g_pointerEnabled = checked; btnPointer->setText(checked ? "Pointer: ON" : "Pointer: OFF"); });
+}
+
+bool PptControllerDock::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == thumbnailList && event->type() == QEvent::KeyPress && g_pointerEnabled) {
+        QKeyEvent* keyEvent = static_cast<QKeyEvent*>(event);
+        int k = keyEvent->key();
+        if (k == Qt::Key_Right || k == Qt::Key_PageDown) {
+            TriggerDebounceNav(true);
+            return true;
+        } else if (k == Qt::Key_Left || k == Qt::Key_PageUp) {
+            TriggerDebounceNav(false);
+            return true;
+        }
+    }
+    return QDockWidget::eventFilter(watched, event);
 }
 
 void PptControllerDock::setStatusText(const QString& text) { statusLabel->setText(text); }
