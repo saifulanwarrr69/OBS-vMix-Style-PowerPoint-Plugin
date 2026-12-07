@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <thread>
 #include <atomic>
+#include <fstream>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
@@ -167,6 +168,87 @@ static void CleanupPowerPointSession(ppt_source_data* data) {
     data->slideShowHwnd = NULL;
 }
 
+// Render PDF menggunakan Windows.Data.Pdf bawaan Windows 10/11 tanpa membuka PowerPoint & tanpa dependensi DLL
+static std::vector<std::string> RenderPdfViaWindowsEngine(const std::wstring& wPdfPath, const std::wstring& outDir, std::string& outError) {
+    std::vector<std::string> results;
+    std::wstring psScriptPath = outDir + L"\\render_pdf.ps1";
+
+    std::string psContent =
+        "param([string]$pdfPath, [string]$outDir)\r\n"
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime\r\n"
+        "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]\r\n"
+        "$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]\r\n"
+        "function Await($WinRtTask, $ResultType) {\r\n"
+        "    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)\r\n"
+        "    $netTask = $asTask.Invoke($null, @($WinRtTask))\r\n"
+        "    $netTask.Wait(-1) | Out-Null\r\n"
+        "    return $netTask.Result\r\n"
+        "}\r\n"
+        "function AwaitAction($WinRtTask) {\r\n"
+        "    $netTask = $asTaskAction.Invoke($null, @($WinRtTask))\r\n"
+        "    $netTask.Wait(-1) | Out-Null\r\n"
+        "}\r\n"
+        "[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null\r\n"
+        "[Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null\r\n"
+        "[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null\r\n"
+        "$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])\r\n"
+        "$pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])\r\n"
+        "$folder = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($outDir)) ([Windows.Storage.StorageFolder])\r\n"
+        "for ($i = 0; $i -lt $pdf.PageCount; $i++) {\r\n"
+        "    $page = $pdf.GetPage($i)\r\n"
+        "    $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions\r\n"
+        "    $opts.DestinationWidth = 1920\r\n"
+        "    if ($page.Size.Width -gt 0) { $opts.DestinationHeight = [uint32](1920 * ($page.Size.Height / $page.Size.Width)) }\r\n"
+        "    $outName = \"Slide$($i + 1).PNG\"\r\n"
+        "    $outFile = Await ($folder.CreateFileAsync($outName, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])\r\n"
+        "    $stream = Await ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])\r\n"
+        "    AwaitAction ($page.RenderToStreamAsync($stream, $opts))\r\n"
+        "    $stream.Dispose()\r\n"
+        "    $page.Dispose()\r\n"
+        "}\r\n";
+
+    std::ofstream ofs(fs::path(psScriptPath), std::ios::binary);
+    ofs.write(psContent.data(), psContent.size());
+    ofs.close();
+
+    std::wstring cmdLine = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+                           psScriptPath + L"\" -pdfPath \"" + wPdfPath + L"\" -outDir \"" + outDir + L"\"";
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 60000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        outError = "Gagal menjalankan Windows PDF Renderer.";
+        return results;
+    }
+
+    int idx = 1;
+    while (true) {
+        std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(idx) + L".PNG";
+        if (!fs::exists(fs::path(wImg))) break;
+        int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
+        std::string uImg(ulen - 1, 0);
+        WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
+        results.push_back(uImg);
+        idx++;
+    }
+
+    if (results.empty()) {
+        outError = "Gagal mengekstrak halaman dari file PDF.";
+    }
+    return results;
+}
+
 static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const std::string& utf8FilePath, std::string& outError) {
     std::vector<std::string> results;
     if (utf8FilePath.empty()) {
@@ -197,6 +279,11 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
     GetTempPathW(MAX_PATH, tempPath);
     std::wstring outDir = std::wstring(tempPath) + L"obs_vmix_ppt_" + std::to_wstring(GetTickCount64());
     fs::create_directories(outDir);
+
+    // Jika file PDF, langsung render via Windows PDF Engine tanpa membuka PowerPoint
+    if (data->is_pdf_file) {
+        return RenderPdfViaWindowsEngine(wFilePath, outDir, outError);
+    }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -259,7 +346,7 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
                 }
             }
 
-            if (!data->is_pdf_file && data->live_anim_mode) {
+            if (data->live_anim_mode) {
                 VARIANT vSSSettings; VariantInit(&vSSSettings);
                 if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vSSSettings, data->pPres, L"SlideShowSettings", 0)) && vSSSettings.pdispVal) {
                     VARIANT argShowType; VariantInit(&argShowType); argShowType.vt = VT_I4; argShowType.lVal = 2;
