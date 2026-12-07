@@ -10,12 +10,9 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMainWindow>
-#include <QTimer>
 #include <QIcon>
 #include <QPixmap>
 #include <QApplication>
-#include <QFileInfo>
-#include <QDateTime>
 
 #include <windows.h>
 #include <oleauto.h>
@@ -23,6 +20,8 @@
 #include <vector>
 #include <filesystem>
 #include <algorithm>
+#include <thread>
+#include <atomic>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
@@ -33,6 +32,8 @@ struct ppt_source_data;
 static ppt_source_data* g_activeSource = nullptr;
 static HHOOK g_keyboardHook = NULL;
 static bool g_pointerEnabled = true;
+static std::atomic<bool> g_watcherRunning{false};
+static std::thread g_watcherThread;
 
 void ppt_next_slide();
 void ppt_prev_slide();
@@ -80,7 +81,7 @@ struct ppt_source_data {
 
     std::vector<std::string> slide_paths;
     std::string current_ppt_file;
-    qint64 last_modified_ms = 0;
+    uint64_t last_write_time = 0;
     int current_index = 0;
     bool is_blackout = false;
     bool live_anim_mode = false;
@@ -91,6 +92,23 @@ struct ppt_source_data {
     IDispatch* pPres = nullptr;
     IDispatch* pSlideShowView = nullptr;
 };
+
+static uint64_t GetFileLastWriteTime(const std::string& utf8Path) {
+    if (utf8Path.empty()) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, NULL, 0);
+    if (wlen <= 1) return 0;
+    std::wstring wPath(wlen - 1, 0);
+    MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, &wPath[0], wlen);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(wPath.c_str(), GetFileExInfoStandard, &fad)) {
+        ULARGE_INTEGER uli;
+        uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        return uli.QuadPart;
+    }
+    return 0;
+}
 
 static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOLESTR ptName, int cArgs...) {
     if (!pDisp) return E_INVALIDARG;
@@ -358,8 +376,7 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
     auto paths = LoadAndStartLivePpt(data, data->current_ppt_file, errMsg);
     if (!paths.empty()) {
         data->slide_paths = paths;
-        QFileInfo fi(QString::fromStdString(data->current_ppt_file));
-        data->last_modified_ms = fi.lastModified().toMSecsSinceEpoch();
+        data->last_write_time = GetFileLastWriteTime(data->current_ppt_file);
 
         if (savedIndex >= (int)data->slide_paths.size()) savedIndex = 0;
         ppt_goto_slide(data, savedIndex);
@@ -467,21 +484,6 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
         g_pointerEnabled = checked;
         btnPointer->setText(checked ? "Pointer: ON" : "Pointer: OFF");
     });
-
-    QTimer* watchTimer = new QTimer(this);
-    connect(watchTimer, &QTimer::timeout, []() {
-        if (g_activeSource && !g_activeSource->current_ppt_file.empty()) {
-            QFileInfo fi(QString::fromStdString(g_activeSource->current_ppt_file));
-            if (fi.exists()) {
-                qint64 currentMod = fi.lastModified().toMSecsSinceEpoch();
-                if (g_activeSource->last_modified_ms > 0 && currentMod > g_activeSource->last_modified_ms) {
-                    g_activeSource->last_modified_ms = currentMod;
-                    PerformPptLoad(g_activeSource, true);
-                }
-            }
-        }
-    });
-    watchTimer->start(2000);
 }
 
 void PptControllerDock::setStatusText(const QString& text) {
@@ -679,14 +681,35 @@ bool obs_module_load(void) {
     QMainWindow* mainWin = static_cast<QMainWindow*>(obs_frontend_get_main_window());
     if (mainWin) {
         g_dock = new PptControllerDock(mainWin);
-        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.1 (vMix Style)", g_dock);
+        obs_frontend_add_dock(g_dock);
     }
 
     g_keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
+
+    g_watcherRunning = true;
+    g_watcherThread = std::thread([]() {
+        while (g_watcherRunning) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            if (g_activeSource && !g_activeSource->current_ppt_file.empty()) {
+                uint64_t mod = GetFileLastWriteTime(g_activeSource->current_ppt_file);
+                if (mod > 0 && g_activeSource->last_write_time > 0 && mod > g_activeSource->last_write_time) {
+                    g_activeSource->last_write_time = mod;
+                    QMetaObject::invokeMethod(qApp, []() {
+                        ppt_reload_current();
+                    }, Qt::QueuedConnection);
+                }
+            }
+        }
+    });
+
     return true;
 }
 
 void obs_module_unload(void) {
+    g_watcherRunning = false;
+    if (g_watcherThread.joinable()) {
+        g_watcherThread.join();
+    }
     if (g_keyboardHook) {
         UnhookWindowsHookEx(g_keyboardHook);
         g_keyboardHook = NULL;
