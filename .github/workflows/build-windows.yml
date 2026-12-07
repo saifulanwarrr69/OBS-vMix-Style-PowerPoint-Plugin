@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 env:
-  OBS_VERSION: "30.2.3"
-  QT_VERSION: "6.6.3"
+  OBS_VERSION: "33.0.3"
+  QT_VERSION: "6.8.3"
 
 jobs:
   build-windows:
@@ -15,26 +15,26 @@ jobs:
 
     steps:
       - name: 1. Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: 2. Setup MSVC & Windows SDK (Auto-detect VS)
+      - name: 2. Setup MSVC & Windows SDK
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: 3. Install Qt6
+      - name: 3. Install Qt6 (6.8.3 for OBS 33.x)
         uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
           host: 'windows'
           target: 'desktop'
-          arch: 'win64_msvc2019_64'
+          arch: 'win64_msvc2022_64'
 
-      - name: 4. Download & Extract OBS Studio SDK
+      - name: 4. Download & Extract OBS Studio 33.0.3 SDK
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "C:\obs-sdk"
-          $obsUrl = "https://github.com/obsproject/obs-studio/releases/download/${{ env.OBS_VERSION }}/OBS-Studio-${{ env.OBS_VERSION }}-Windows.zip"
+          $obsUrl = "https://github.com/obsproject/obs-studio/releases/download/${{ env.OBS_VERSION }}/OBS-Studio-${{ env.OBS_VERSION }}-Windows-x64.zip"
           Invoke-WebRequest -Uri $obsUrl -OutFile "C:\obs-sdk\obs.zip"
           Expand-Archive -Path "C:\obs-sdk\obs.zip" -DestinationPath "C:\obs-sdk\obs-bin" -Force
 
@@ -78,7 +78,7 @@ jobs:
           iscc "installer\setup.iss"
 
       - name: 8. Upload Hasil Build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: OBS-vMix-PPT-Plugin-Windows
           path: |
