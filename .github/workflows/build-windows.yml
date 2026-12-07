@@ -42,11 +42,23 @@ jobs:
           Invoke-WebRequest -Uri $srcUrl -OutFile "C:\obs-sdk\obs-src.zip"
           Expand-Archive -Path "C:\obs-sdk\obs-src.zip" -DestinationPath "C:\obs-sdk\obs-src" -Force
 
-      - name: 5. Generate .lib & Build Plugin DLL
+      - name: 5. Generate obsconfig.h, .lib & Build Plugin DLL
         shell: pwsh
         run: |
           $obsBinDir = "C:\obs-sdk\obs-bin"
           $obsSrcDir = "C:\obs-sdk\obs-src\obs-studio-${{ env.OBS_VERSION }}"
+
+          # Buat obsconfig.h yang dibutuhkan oleh libobs/obs-config.h pada OBS 31+
+          @"
+          #pragma once
+          #define OBS_VERSION "${{ env.OBS_VERSION }}"
+          #define OBS_DATA_PATH "../../data"
+          #define OBS_INSTALL_PREFIX ""
+          #define OBS_PLUGIN_DESTINATION "obs-plugins/64bit"
+          #define OBS_RELATIVE_PREFIX "../../"
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          "@ | Out-File -FilePath "$obsSrcDir\libobs\obsconfig.h" -Encoding ASCII
 
           foreach ($dll in @("obs", "obs-frontend-api")) {
               $dllPath = "$obsBinDir\bin\64bit\$dll.dll"
