@@ -37,6 +37,8 @@ namespace fs = std::filesystem;
 
 struct ppt_source_data;
 static ppt_source_data* g_activeSource = nullptr;
+static std::vector<ppt_source_data*> g_allSources;
+static std::mutex g_sourcesMtx;
 static HHOOK g_keyboardHook = NULL;
 static bool g_pointerEnabled = true;
 static std::atomic<bool> g_watcherRunning{false};
@@ -190,9 +192,11 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
         pathsCopy = data->slide_paths;
     }
 
-    if (!data->is_pdf_file && data->pSlideShowView) {
+    if (!data->is_pdf_file && data->live_anim_mode && data->pSlideShowView) {
+        VARIANT argReset; VariantInit(&argReset); argReset.vt = VT_I4; argReset.lVal = -1;
         VARIANT argSlideNum; VariantInit(&argSlideNum); argSlideNum.vt = VT_I4; argSlideNum.lVal = index + 1;
-        AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"GotoSlide", 1, argSlideNum);
+        // Args di IDispatch::Invoke urutan terbalik (arg2 dulu, lalu arg1)
+        AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"GotoSlide", 2, argReset, argSlideNum);
     }
 
     QImage img(QString::fromStdString(targetPath));
@@ -208,6 +212,32 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
         data->static_cx = w;
         data->static_cy = h;
         obs_leave_graphics();
+    }
+
+    // Sinkronkan juga semua instance duplikat yang membuka file yang sama
+    {
+        std::lock_guard<std::mutex> slock(g_sourcesMtx);
+        for (auto* other : g_allSources) {
+            if (other != data && other->current_ppt_file == data->current_ppt_file) {
+                std::lock_guard<std::mutex> plock(other->paths_mtx);
+                if (!other->slide_paths.empty() && index < (int)other->slide_paths.size()) {
+                    other->current_index = index;
+                    QImage oImg(QString::fromStdString(other->slide_paths[index]));
+                    if (!oImg.isNull()) {
+                        QImage oBgra = oImg.convertToFormat(QImage::Format_ARGB32);
+                        uint32_t ow = (uint32_t)oBgra.width();
+                        uint32_t oh = (uint32_t)oBgra.height();
+                        const uint8_t* obits = oBgra.constBits();
+                        obs_enter_graphics();
+                        if (other->static_texture) gs_texture_destroy(other->static_texture);
+                        other->static_texture = gs_texture_create(ow, oh, GS_BGRA, 1, &obits, 0);
+                        other->static_cx = ow;
+                        other->static_cy = oh;
+                        obs_leave_graphics();
+                    }
+                }
+            }
+        }
     }
 
     if (g_dock && g_activeSource == data) {
@@ -404,20 +434,7 @@ void ppt_next_slide() {
     { std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx); count = g_activeSource->slide_paths.size(); curIdx = g_activeSource->current_index; }
     if (count == 0) return;
 
-    if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
-        AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Next", 0);
-        int nextIdx = std::min(curIdx + 1, (int)count - 1);
-        std::vector<std::string> pathsCopy;
-        {
-            std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
-            g_activeSource->current_index = nextIdx;
-            pathsCopy = g_activeSource->slide_paths;
-        }
-        if (g_dock) {
-            g_dock->setSelectedIndex(nextIdx);
-            g_dock->updateDualPreview(pathsCopy, nextIdx);
-        }
-    } else if (curIdx + 1 < (int)count) {
+    if (curIdx + 1 < (int)count) {
         ppt_goto_slide(g_activeSource, curIdx + 1);
     }
 }
@@ -428,20 +445,7 @@ void ppt_prev_slide() {
     { std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx); count = g_activeSource->slide_paths.size(); curIdx = g_activeSource->current_index; }
     if (count == 0) return;
 
-    if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
-        AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Previous", 0);
-        int prevIdx = std::max(curIdx - 1, 0);
-        std::vector<std::string> pathsCopy;
-        {
-            std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
-            g_activeSource->current_index = prevIdx;
-            pathsCopy = g_activeSource->slide_paths;
-        }
-        if (g_dock) {
-            g_dock->setSelectedIndex(prevIdx);
-            g_dock->updateDualPreview(pathsCopy, prevIdx);
-        }
-    } else if (curIdx - 1 >= 0) {
+    if (curIdx - 1 >= 0) {
         ppt_goto_slide(g_activeSource, curIdx - 1);
     }
 }
@@ -638,6 +642,10 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
 static void* ppt_create(obs_data_t* settings, obs_source_t* source) {
     auto* data = new ppt_source_data();
     data->source = source;
+    {
+        std::lock_guard<std::mutex> lock(g_sourcesMtx);
+        g_allSources.push_back(data);
+    }
     g_activeSource = data;
     ppt_update(data, settings);
     return data;
@@ -645,6 +653,10 @@ static void* ppt_create(obs_data_t* settings, obs_source_t* source) {
 
 static void ppt_destroy(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
+    {
+        std::lock_guard<std::mutex> lock(g_sourcesMtx);
+        g_allSources.erase(std::remove(g_allSources.begin(), g_allSources.end(), data), g_allSources.end());
+    }
     if (g_activeSource == data) g_activeSource = nullptr;
     CleanupPowerPointSession(data);
     obs_enter_graphics();
