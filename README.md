@@ -14,18 +14,27 @@
 
 ## Key Features
 
-* **Direct PowerPoint Input:** Load `.pptx` or `.ppt` files directly as a *Source* in OBS without using *Window Capture* or dedicating a secondary monitor.
-* **Auto-Generate 1080p Slides:** Automatically exports all presentation slides into `1920x1080` PNG images in the background for smooth, lag-free playback.
-* **vMix-Style Dock Controller:** Includes a dedicated dock panel featuring a visual thumbnail grid of all slides, **Prev / Next** navigation buttons, an instant **Blackout** toggle, and an active slide counter.
-* **Global Wireless Presenter (Clicker) Support:** Captures *Next / Previous* signals from USB wireless clickers at the OS level, allowing presenters to advance slides even when the operator is clicking other scenes or adjusting audio in OBS.
-
+* **Direct Input Source (`PowerPoint / PDF Presentation (vMix Style)`):** Add presentations directly as a clean video source in any OBS Scene without capturing desktop windows.
+* **Native PDF Engine with Progressive Instant Loading:**
+  * Renders `.pdf` files natively using Windows' built-in PDF engine—no Microsoft PowerPoint required for PDFs.
+  * **Zero UI Freeze:** Large 50–200+ page PDF decks display Slide 1 in under a second while remaining pages load asynchronously in the background.
+* **vMix-Style Controller Dock:**
+  * **Dual Preview Monitors:** Real-time **ACTIVE (LIVE)** and **NEXT SLIDE (PREVIEW)** thumbnails at the top of the dock.
+  * **Visual Thumbnail Grid:** Click any slide thumbnail to jump directly to that slide.
+  * **Instant Blackout Toggle:** Hide/black out the presentation output with one click without removing the source.
+* **Global Presenter Clicker / Wireless Remote Support:**
+  * Intercepts standard presenter remote keys (`Page Down` / `Right Arrow` for Next, `Page Up` / `Left Arrow` for Previous) even when OBS is not the focused window.
+  * Includes a quick **Pointer: ON/OFF** toggle in the dock.
+* **Auto-Sync File Watcher & Reload:** Automatically detects file modifications on disk and updates slides in-place without losing your current slide index.
+* **Live Animation & Video Mode:** Optional real-time PowerPoint Slide Show capture mode for `.pptx`/`.ppt` presentations with animations and embedded videos.
+  
 ---
 
 ## System Requirements
 
-* **Windows 10 / Windows 11** (64-bit)
-* **OBS Studio** version 30.x or newer (64-bit)
-* **Microsoft PowerPoint Desktop** (Office 2016 / 2019 / 2021 / Microsoft 365) installed and activated on the same PC.
+* **OS:** Windows 10 / Windows 11 (64-bit)
+* **OBS Studio:** Version 31.0 or newer (tested on **OBS Studio 32.x – 33.0.3**)
+* **Microsoft PowerPoint Desktop:** Required **only** when loading `.pptx` or `.ppt` files (not required for `.pdf` files).
 
 ---
 
@@ -52,10 +61,11 @@
 3. If the panel is hidden or accidentally closed, navigate to the top menu Docks → PPT Controller (vMix Style), then drag and dock it to your preferred side of the OBS interface.
 
 ### Step 2: Load a PowerPoint File
-1. In the Sources panel, click the + icon → select PowerPoint Presentation (vMix Style) → click OK.
-2. Click Browse, select your .pptx or .ppt file from your computer, and click OK.
-3. Wait a few seconds—Microsoft PowerPoint will briefly open minimized in the background to export all slides, then close automatically.
-4. All slides will appear as thumbnails in the PPT Controller (vMix Style) dock, and the first slide will immediately display on your OBS canvas.
+1. In OBS Studio, click **`+`** under **Sources** and select **`PowerPoint / PDF Presentation (vMix Style)`**.
+2. Click **Browse** and select your `.pptx`, `.ppt`, or `.pdf` presentation file.
+3. *(Optional)* Enable **Live Animation & Video Mode** if your `.pptx` deck uses slide animations or embedded video playback.
+4. Open the controller dock via **Docks → PPT & PDF Controller v1.1 (vMix Style)** and dock it anywhere in your OBS workspace.
+5. Use your wireless presenter clicker, thumbnail grid, or **Prev / Next / Blackout** buttons to run your presentation live.
 
 ### Step 3: Control Slides During a Live Broadcast
 1. Jump to Any Slide: Click directly on any slide thumbnail in the PPT Controller panel to display it immediately on the OBS canvas.
