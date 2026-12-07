@@ -45,17 +45,16 @@ void ppt_next_slide();
 void ppt_prev_slide();
 void ppt_reload_current();
 
-static bool TriggerDebounceNav(bool isNext) {
+static void TriggerDebounceNav(bool isNext) {
     uint64_t now = GetTickCount64();
     uint64_t prev = g_lastNavTick.load();
-    if (now - prev < 80) return true; // cegah double-trigger antara hook & Qt event
+    if (now - prev < 90) return;
     g_lastNavTick.store(now);
     if (isNext) {
         QMetaObject::invokeMethod(qApp, []() { ppt_next_slide(); }, Qt::QueuedConnection);
     } else {
         QMetaObject::invokeMethod(qApp, []() { ppt_prev_slide(); }, Qt::QueuedConnection);
     }
-    return true;
 }
 
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -403,15 +402,18 @@ void ppt_next_slide() {
     if (count == 0) return;
 
     if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
+        // Kirim perintah Next ke PowerPoint SlideShow dan sinkronkan UI OBS ke slide berikutnya
         AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Next", 0);
-        VARIANT vPos; VariantInit(&vPos);
-        if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vPos, g_activeSource->pSlideShowView, L"CurrentShowPosition", 0))) {
-            int pos = vPos.lVal - 1;
+        int nextIdx = std::min(curIdx + 1, (int)count - 1);
+        std::vector<std::string> pathsCopy;
+        {
             std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
-            if (pos >= 0 && pos < (int)g_activeSource->slide_paths.size()) {
-                g_activeSource->current_index = pos;
-                if (g_dock) { g_dock->setSelectedIndex(pos); g_dock->updateDualPreview(g_activeSource->slide_paths, pos); }
-            }
+            g_activeSource->current_index = nextIdx;
+            pathsCopy = g_activeSource->slide_paths;
+        }
+        if (g_dock) {
+            g_dock->setSelectedIndex(nextIdx);
+            g_dock->updateDualPreview(pathsCopy, nextIdx);
         }
     } else if (curIdx + 1 < (int)count) {
         ppt_goto_slide(g_activeSource, curIdx + 1);
@@ -426,14 +428,16 @@ void ppt_prev_slide() {
 
     if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
         AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Previous", 0);
-        VARIANT vPos; VariantInit(&vPos);
-        if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vPos, g_activeSource->pSlideShowView, L"CurrentShowPosition", 0))) {
-            int pos = vPos.lVal - 1;
+        int prevIdx = std::max(curIdx - 1, 0);
+        std::vector<std::string> pathsCopy;
+        {
             std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
-            if (pos >= 0 && pos < (int)g_activeSource->slide_paths.size()) {
-                g_activeSource->current_index = pos;
-                if (g_dock) { g_dock->setSelectedIndex(pos); g_dock->updateDualPreview(g_activeSource->slide_paths, pos); }
-            }
+            g_activeSource->current_index = prevIdx;
+            pathsCopy = g_activeSource->slide_paths;
+        }
+        if (g_dock) {
+            g_dock->setSelectedIndex(prevIdx);
+            g_dock->updateDualPreview(pathsCopy, prevIdx);
         }
     } else if (curIdx - 1 >= 0) {
         ppt_goto_slide(g_activeSource, curIdx - 1);
@@ -532,6 +536,9 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
     thumbnailList->setIconSize(QSize(144, 81));
     thumbnailList->setResizeMode(QListView::Adjust);
     thumbnailList->setSpacing(6);
+
+    // Pasang filter global di qApp & thumbnailList agar panah Kanan/Kiri/Atas/Bawah selalu +1/-1 slide
+    qApp->installEventFilter(this);
     thumbnailList->installEventFilter(this);
 
     QHBoxLayout* btnLayout = new QHBoxLayout();
@@ -557,14 +564,17 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
 }
 
 bool PptControllerDock::eventFilter(QObject* watched, QEvent* event) {
-    if (watched == thumbnailList && event->type() == QEvent::KeyPress && g_pointerEnabled) {
+    if (g_pointerEnabled && g_activeSource && (event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride)) {
         QKeyEvent* keyEvent = static_cast<QKeyEvent*>(event);
         int k = keyEvent->key();
-        if (k == Qt::Key_Right || k == Qt::Key_PageDown) {
-            TriggerDebounceNav(true);
+        // Tangkap Kanan/PageDown/Bawah -> Next Slide (+1), Kiri/PageUp/Atas -> Prev Slide (-1)
+        if (k == Qt::Key_Right || k == Qt::Key_PageDown || (watched == thumbnailList && k == Qt::Key_Down)) {
+            if (event->type() == QEvent::KeyPress) TriggerDebounceNav(true);
+            event->accept();
             return true;
-        } else if (k == Qt::Key_Left || k == Qt::Key_PageUp) {
-            TriggerDebounceNav(false);
+        } else if (k == Qt::Key_Left || k == Qt::Key_PageUp || (watched == thumbnailList && k == Qt::Key_Up)) {
+            if (event->type() == QEvent::KeyPress) TriggerDebounceNav(false);
+            event->accept();
             return true;
         }
     }
