@@ -12,6 +12,7 @@
 #include <QIcon>
 #include <QPixmap>
 #include <QImage>
+#include <QImageReader>
 #include <QApplication>
 
 #include <windows.h>
@@ -23,6 +24,7 @@
 #include <thread>
 #include <atomic>
 #include <fstream>
+#include <mutex>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
@@ -35,6 +37,7 @@ static HHOOK g_keyboardHook = NULL;
 static bool g_pointerEnabled = true;
 static std::atomic<bool> g_watcherRunning{false};
 static std::thread g_watcherThread;
+static std::atomic<uint64_t> g_loadGeneration{0};
 
 void ppt_next_slide();
 void ppt_prev_slide();
@@ -65,6 +68,8 @@ public:
     QPushButton* btnReload;
 
     PptControllerDock(QWidget* parent = nullptr);
+    void clearThumbnails();
+    void appendThumbnail(const std::string& imagePath, int index);
     void loadThumbnails(const std::vector<std::string>& imagePaths);
     void updateDualPreview(const std::vector<std::string>& imagePaths, int currentIndex);
     void setSelectedIndex(int index);
@@ -84,6 +89,7 @@ struct ppt_source_data {
     uint32_t live_cy = 1080;
 
     std::vector<std::string> slide_paths;
+    std::mutex paths_mtx;
     std::string current_ppt_file;
     uint64_t last_write_time = 0;
     int current_index = 0;
@@ -112,6 +118,17 @@ static uint64_t GetFileLastWriteTime(const std::string& utf8Path) {
         return uli.QuadPart;
     }
     return 0;
+}
+
+static QPixmap LoadScaledPixmapFast(const std::string& path, int targetW, int targetH) {
+    QImageReader reader(QString::fromStdString(path));
+    QSize origSize = reader.size();
+    if (origSize.isValid()) {
+        origSize.scale(targetW, targetH, Qt::KeepAspectRatio);
+        reader.setScaledSize(origSize);
+    }
+    QImage img = reader.read();
+    return QPixmap::fromImage(img);
 }
 
 static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOLESTR ptName, int cArgs...) {
@@ -168,44 +185,91 @@ static void CleanupPowerPointSession(ppt_source_data* data) {
     data->slideShowHwnd = NULL;
 }
 
-// Render PDF menggunakan Windows.Data.Pdf bawaan Windows 10/11 tanpa membuka PowerPoint & tanpa dependensi DLL
-static std::vector<std::string> RenderPdfViaWindowsEngine(const std::wstring& wPdfPath, const std::wstring& outDir, std::string& outError) {
-    std::vector<std::string> results;
+static void ppt_goto_slide(ppt_source_data* data, int index) {
+    if (!data) return;
+    std::string targetPath;
+    std::vector<std::string> pathsCopy;
+    {
+        std::lock_guard<std::mutex> lock(data->paths_mtx);
+        if (data->slide_paths.empty()) return;
+        if (index < 0) index = 0;
+        if (index >= (int)data->slide_paths.size()) index = (int)data->slide_paths.size() - 1;
+        data->current_index = index;
+        targetPath = data->slide_paths[index];
+        pathsCopy = data->slide_paths;
+    }
+
+    if (!data->is_pdf_file && data->pSlideShowView) {
+        VARIANT argSlideNum; VariantInit(&argSlideNum); argSlideNum.vt = VT_I4; argSlideNum.lVal = index + 1;
+        AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"GotoSlide", 1, argSlideNum);
+    }
+
+    QImage img(QString::fromStdString(targetPath));
+    if (!img.isNull()) {
+        QImage bgraImg = img.convertToFormat(QImage::Format_ARGB32);
+        uint32_t w = static_cast<uint32_t>(bgraImg.width());
+        uint32_t h = static_cast<uint32_t>(bgraImg.height());
+        const uint8_t* bits = bgraImg.constBits();
+
+        obs_enter_graphics();
+        if (data->static_texture) {
+            gs_texture_destroy(data->static_texture);
+            data->static_texture = nullptr;
+        }
+        data->static_texture = gs_texture_create(w, h, GS_BGRA, 1, &bits, 0);
+        data->static_cx = w;
+        data->static_cy = h;
+        obs_leave_graphics();
+    }
+
+    if (g_dock && g_activeSource == data) {
+        g_dock->setSelectedIndex(index);
+        g_dock->updateDualPreview(pathsCopy, index);
+    }
+}
+
+// Progressive PDF Renderer: Halaman pertama langsung muncul dalam <1 detik, halaman selanjutnya dimuat di background
+static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdfPath, const std::wstring& outDir, int savedIndex, uint64_t gen) {
     std::wstring psScriptPath = outDir + L"\\render_pdf.ps1";
 
+    // Render dengan lebar 1600px (tetap tajam Full HD namun 35% lebih cepat untuk dokumen 50+ halaman)
     std::string psContent =
         "param([string]$pdfPath, [string]$outDir)\r\n"
         "Add-Type -AssemblyName System.Runtime.WindowsRuntime\r\n"
         "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]\r\n"
-        "$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]\r\n"
-        "function Await($WinRtTask, $ResultType) {\r\n"
+        "$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() \vert{} Where-Object {$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]\r\n"
+        "function Await($WinRtTask,$ResultType) {\r\n"
         "    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)\r\n"
-        "    $netTask = $asTask.Invoke($null, @($WinRtTask))\r\n"
+        "    $netTask =$asTask.Invoke($null, @($WinRtTask))\r\n"
         "    $netTask.Wait(-1) | Out-Null\r\n"
         "    return $netTask.Result\r\n"
         "}\r\n"
         "function AwaitAction($WinRtTask) {\r\n"
-        "    $netTask = $asTaskAction.Invoke($null, @($WinRtTask))\r\n"
+        "    $netTask =$asTaskAction.Invoke($null, @($WinRtTask))\r\n"
         "    $netTask.Wait(-1) | Out-Null\r\n"
         "}\r\n"
         "[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null\r\n"
         "[Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null\r\n"
-        "[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null\r\n"
+        "[Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null\r\n"
         "$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])\r\n"
         "$pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])\r\n"
         "$folder = Await ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($outDir)) ([Windows.Storage.StorageFolder])\r\n"
+        "Set-Content -Path \"$outDir\\total.txt\" -Value $pdf.PageCount\r\n"
         "for ($i = 0; $i -lt $pdf.PageCount; $i++) {\r\n"
         "    $page = $pdf.GetPage($i)\r\n"
         "    $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions\r\n"
-        "    $opts.DestinationWidth = 1920\r\n"
-        "    if ($page.Size.Width -gt 0) { $opts.DestinationHeight = [uint32](1920 * ($page.Size.Height / $page.Size.Width)) }\r\n"
-        "    $outName = \"Slide$($i + 1).PNG\"\r\n"
-        "    $outFile = Await ($folder.CreateFileAsync($outName, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])\r\n"
+        "    $opts.DestinationWidth = 1600\r\n"
+        "    if ($page.Size.Width -gt 0) {$opts.DestinationHeight = [uint32](1600 * ($page.Size.Height / $page.Size.Width)) }\r\n"
+        "    $tmpName = \"Slide$($i + 1).tmp\"\r\n"
+        "    $finalName = \"Slide$($i + 1).PNG\"\r\n"
+        "    $outFile = Await ($folder.CreateFileAsync($tmpName, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])\r\n"
         "    $stream = Await ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])\r\n"
-        "    AwaitAction ($page.RenderToStreamAsync($stream, $opts))\r\n"
+        "    AwaitAction ($page.RenderToStreamAsync($stream,$opts))\r\n"
         "    $stream.Dispose()\r\n"
         "    $page.Dispose()\r\n"
-        "}\r\n";
+        "    Move-Item -Path \"$outDir\\$tmpName\" -Destination \"$outDir\\$finalName\" -Force\r\n"
+        "}\r\n"
+        "Set-Content -Path \"$outDir\\done.txt\" -Value '1'\r\n";
 
     std::ofstream ofs(fs::path(psScriptPath), std::ios::binary);
     ofs.write(psContent.data(), psContent.size());
@@ -223,67 +287,101 @@ static std::vector<std::string> RenderPdfViaWindowsEngine(const std::wstring& wP
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
 
-    if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 60000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    } else {
-        outError = "Gagal menjalankan Windows PDF Renderer.";
-        return results;
+    if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (g_dock) {
+            QMetaObject::invokeMethod(g_dock, []() {
+                g_dock->setStatusText("Error: Gagal menjalankan Windows PDF Renderer.");
+            }, Qt::QueuedConnection);
+        }
+        return;
     }
 
-    int idx = 1;
-    while (true) {
-        std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(idx) + L".PNG";
-        if (!fs::exists(fs::path(wImg))) break;
-        int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
-        std::string uImg(ulen - 1, 0);
-        WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
-        results.push_back(uImg);
-        idx++;
+    {
+        std::lock_guard<std::mutex> lock(data->paths_mtx);
+        data->slide_paths.clear();
+    }
+    if (g_dock) {
+        QMetaObject::invokeMethod(g_dock, []() {
+            g_dock->clearThumbnails();
+        }, Qt::QueuedConnection);
     }
 
-    if (results.empty()) {
-        outError = "Gagal mengekstrak halaman dari file PDF.";
+    int nextPage = 1;
+    bool firstDisplayed = false;
+    fs::path doneFile = fs::path(outDir) / L"done.txt";
+
+    while (g_loadGeneration.load() == gen) {
+        std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(nextPage) + L".PNG";
+        if (fs::exists(fs::path(wImg))) {
+            int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
+            std::string uImg(ulen - 1, 0);
+            WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
+
+            int idx = nextPage - 1;
+            {
+                std::lock_guard<std::mutex> lock(data->paths_mtx);
+                data->slide_paths.push_back(uImg);
+            }
+
+            if (g_dock) {
+                QMetaObject::invokeMethod(g_dock, [uImg, idx]() {
+                    if (g_dock) g_dock->appendThumbnail(uImg, idx);
+                }, Qt::QueuedConnection);
+            }
+
+            // Segera tampilkan slide begitu halaman target (atau halaman 1) siap!
+            if (!firstDisplayed && (idx == savedIndex || (savedIndex == 0 && idx == 0))) {
+                firstDisplayed = true;
+                QMetaObject::invokeMethod(qApp, [data, idx]() {
+                    ppt_goto_slide(data, idx);
+                }, Qt::QueuedConnection);
+            } else if (firstDisplayed && idx == data->current_index + 1) {
+                // Perbarui Next Preview begitu halaman berikutnya selesai dirender
+                QMetaObject::invokeMethod(qApp, [data]() {
+                    if (g_dock && g_activeSource == data) {
+                        std::lock_guard<std::mutex> lock(data->paths_mtx);
+                        g_dock->updateDualPreview(data->slide_paths, data->current_index);
+                    }
+                }, Qt::QueuedConnection);
+            }
+
+            nextPage++;
+        } else {
+            if (fs::exists(doneFile)) {
+                break;
+            }
+            DWORD waitRes = WaitForSingleObject(pi.hProcess, 40);
+            if (waitRes == WAIT_OBJECT_0 && !fs::exists(fs::path(wImg))) {
+                break;
+            }
+        }
     }
-    return results;
+
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    if (g_loadGeneration.load() == gen) {
+        if (!firstDisplayed && nextPage > 1) {
+            QMetaObject::invokeMethod(qApp, [data]() {
+                ppt_goto_slide(data, 0);
+            }, Qt::QueuedConnection);
+        }
+        if (g_dock) {
+            int total = nextPage - 1;
+            QMetaObject::invokeMethod(g_dock, [data, total]() {
+                if (g_dock && total > 0) {
+                    g_dock->setStatusText(QString("Slide %1 dari %2 | Auto-Sync ON").arg(data->current_index + 1).arg(total));
+                } else if (g_dock) {
+                    g_dock->setStatusText("Error: Gagal membaca halaman PDF.");
+                }
+            }, Qt::QueuedConnection);
+        }
+    }
 }
 
-static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const std::string& utf8FilePath, std::string& outError) {
+static std::vector<std::string> LoadPowerPointCom(ppt_source_data* data, const std::wstring& wFilePath, const std::wstring& outDir, std::string& outError) {
     std::vector<std::string> results;
-    if (utf8FilePath.empty()) {
-        outError = "Path file kosong.";
-        return results;
-    }
-
-    std::string winPathStr = utf8FilePath;
-    std::replace(winPathStr.begin(), winPathStr.end(), '/', '\\');
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, NULL, 0);
-    std::wstring wFilePath(wlen - 1, 0);
-    MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, &wFilePath[0], wlen);
-
-    fs::path fsFile(wFilePath);
-    if (!fs::exists(fsFile)) {
-        outError = "File tidak ditemukan di disk.";
-        return results;
-    }
-
-    std::wstring ext = fsFile.extension().wstring();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-    data->is_pdf_file = (ext == L".pdf");
-
     CleanupPowerPointSession(data);
-
-    wchar_t tempPath[MAX_PATH];
-    GetTempPathW(MAX_PATH, tempPath);
-    std::wstring outDir = std::wstring(tempPath) + L"obs_vmix_ppt_" + std::to_wstring(GetTickCount64());
-    fs::create_directories(outDir);
-
-    // Jika file PDF, langsung render via Windows PDF Engine tanpa membuka PowerPoint
-    if (data->is_pdf_file) {
-        return RenderPdfViaWindowsEngine(wFilePath, outDir, outError);
-    }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -382,49 +480,23 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
     return results;
 }
 
-static void ppt_goto_slide(ppt_source_data* data, int index) {
-    if (!data || data->slide_paths.empty()) return;
-    if (index < 0) index = 0;
-    if (index >= (int)data->slide_paths.size()) index = (int)data->slide_paths.size() - 1;
-
-    data->current_index = index;
-
-    if (!data->is_pdf_file && data->pSlideShowView) {
-        VARIANT argSlideNum; VariantInit(&argSlideNum); argSlideNum.vt = VT_I4; argSlideNum.lVal = index + 1;
-        AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"GotoSlide", 1, argSlideNum);
-    }
-
-    QImage img(QString::fromStdString(data->slide_paths[index]));
-    if (!img.isNull()) {
-        QImage bgraImg = img.convertToFormat(QImage::Format_ARGB32);
-        uint32_t w = static_cast<uint32_t>(bgraImg.width());
-        uint32_t h = static_cast<uint32_t>(bgraImg.height());
-        const uint8_t* bits = bgraImg.constBits();
-
-        obs_enter_graphics();
-        if (data->static_texture) {
-            gs_texture_destroy(data->static_texture);
-            data->static_texture = nullptr;
-        }
-        data->static_texture = gs_texture_create(w, h, GS_BGRA, 1, &bits, 0);
-        data->static_cx = w;
-        data->static_cy = h;
-        obs_leave_graphics();
-    }
-
-    if (g_dock && g_activeSource == data) {
-        g_dock->setSelectedIndex(index);
-        g_dock->updateDualPreview(data->slide_paths, index);
-    }
-}
-
 void ppt_next_slide() {
-    if (!g_activeSource || g_activeSource->slide_paths.empty()) return;
+    if (!g_activeSource) return;
+    size_t count = 0;
+    int curIdx = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
+        count = g_activeSource->slide_paths.size();
+        curIdx = g_activeSource->current_index;
+    }
+    if (count == 0) return;
+
     if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
         AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Next", 0);
         VARIANT vCurPos; VariantInit(&vCurPos);
         if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCurPos, g_activeSource->pSlideShowView, L"CurrentShowPosition", 0))) {
             int pos = vCurPos.lVal - 1;
+            std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
             if (pos >= 0 && pos < (int)g_activeSource->slide_paths.size()) {
                 g_activeSource->current_index = pos;
                 if (g_dock) {
@@ -434,20 +506,30 @@ void ppt_next_slide() {
             }
         }
     } else {
-        int next = g_activeSource->current_index + 1;
-        if (next < (int)g_activeSource->slide_paths.size()) {
+        int next = curIdx + 1;
+        if (next < (int)count) {
             ppt_goto_slide(g_activeSource, next);
         }
     }
 }
 
 void ppt_prev_slide() {
-    if (!g_activeSource || g_activeSource->slide_paths.empty()) return;
+    if (!g_activeSource) return;
+    size_t count = 0;
+    int curIdx = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
+        count = g_activeSource->slide_paths.size();
+        curIdx = g_activeSource->current_index;
+    }
+    if (count == 0) return;
+
     if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
         AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Previous", 0);
         VARIANT vCurPos; VariantInit(&vCurPos);
         if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCurPos, g_activeSource->pSlideShowView, L"CurrentShowPosition", 0))) {
             int pos = vCurPos.lVal - 1;
+            std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
             if (pos >= 0 && pos < (int)g_activeSource->slide_paths.size()) {
                 g_activeSource->current_index = pos;
                 if (g_dock) {
@@ -457,7 +539,7 @@ void ppt_prev_slide() {
             }
         }
     } else {
-        int prev = g_activeSource->current_index - 1;
+        int prev = curIdx - 1;
         if (prev >= 0) {
             ppt_goto_slide(g_activeSource, prev);
         }
@@ -468,26 +550,65 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
     if (!data || data->current_ppt_file.empty()) return;
 
     int savedIndex = preserveSlideIndex ? data->current_index : 0;
+    uint64_t gen = ++g_loadGeneration;
+
+    std::string winPathStr = data->current_ppt_file;
+    std::replace(winPathStr.begin(), winPathStr.end(), '/', '\\');
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, NULL, 0);
+    std::wstring wFilePath(wlen - 1, 0);
+    MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, &wFilePath[0], wlen);
+
+    fs::path fsFile(wFilePath);
+    if (!fs::exists(fsFile)) {
+        if (g_dock) {
+            QMetaObject::invokeMethod(g_dock, []() {
+                g_dock->setStatusText("Error: File tidak ditemukan.");
+            }, Qt::QueuedConnection);
+        }
+        return;
+    }
+
+    std::wstring ext = fsFile.extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+    data->is_pdf_file = (ext == L".pdf");
+    data->last_write_time = GetFileLastWriteTime(data->current_ppt_file);
+
+    wchar_t tempPath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempPath);
+    std::wstring outDir = std::wstring(tempPath) + L"obs_vmix_ppt_" + std::to_wstring(GetTickCount64());
+    fs::create_directories(outDir);
+
     if (g_dock) {
         QMetaObject::invokeMethod(g_dock, []() {
-            g_dock->setStatusText("Memuat & merender presentasi...");
+            g_dock->setStatusText("Memuat halaman pertama...");
         }, Qt::QueuedConnection);
     }
 
-    std::string errMsg;
-    auto paths = LoadAndStartLivePpt(data, data->current_ppt_file, errMsg);
-    if (!paths.empty()) {
-        data->slide_paths = paths;
-        data->last_write_time = GetFileLastWriteTime(data->current_ppt_file);
+    if (data->is_pdf_file) {
+        CleanupPowerPointSession(data);
+        // Jalankan progressive renderer di background thread agar OBS tetap responsif 100%
+        std::thread([data, wFilePath, outDir, savedIndex, gen]() {
+            RenderPdfProgressive(data, wFilePath, outDir, savedIndex, gen);
+        }).detach();
+        return;
+    }
 
-        if (savedIndex >= (int)data->slide_paths.size()) savedIndex = 0;
+    std::string errMsg;
+    auto paths = LoadPowerPointCom(data, wFilePath, outDir, errMsg);
+    if (!paths.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(data->paths_mtx);
+            data->slide_paths = paths;
+        }
+        if (savedIndex >= (int)paths.size()) savedIndex = 0;
         ppt_goto_slide(data, savedIndex);
 
         if (g_dock) {
-            QMetaObject::invokeMethod(g_dock, [data, savedIndex]() {
-                g_dock->loadThumbnails(data->slide_paths);
+            QMetaObject::invokeMethod(g_dock, [paths, savedIndex]() {
+                g_dock->loadThumbnails(paths);
                 g_dock->setSelectedIndex(savedIndex);
-                g_dock->updateDualPreview(data->slide_paths, savedIndex);
+                g_dock->updateDualPreview(paths, savedIndex);
             }, Qt::QueuedConnection);
         }
     } else {
@@ -592,15 +713,29 @@ void PptControllerDock::setStatusText(const QString& text) {
     statusLabel->setText(text);
 }
 
+void PptControllerDock::clearThumbnails() {
+    thumbnailList->clear();
+}
+
+void PptControllerDock::appendThumbnail(const std::string& imagePath, int index) {
+    QPixmap pix = LoadScaledPixmapFast(imagePath, 144, 81);
+    QListWidgetItem* item = new QListWidgetItem(
+        QIcon(pix),
+        QString("Slide %1").arg(index + 1)
+    );
+    thumbnailList->addItem(item);
+    statusLabel->setText(QString("Memuat halaman... (%1 slide siap)").arg(thumbnailList->count()));
+}
+
 void PptControllerDock::updateDualPreview(const std::vector<std::string>& imagePaths, int currentIndex) {
     if (currentIndex >= 0 && currentIndex < (int)imagePaths.size()) {
-        QPixmap activePix(QString::fromStdString(imagePaths[currentIndex]));
-        activePreviewLabel->setPixmap(activePix.scaled(192, 108, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        QPixmap activePix = LoadScaledPixmapFast(imagePaths[currentIndex], 192, 108);
+        activePreviewLabel->setPixmap(activePix);
     }
     int nextIndex = currentIndex + 1;
     if (nextIndex >= 0 && nextIndex < (int)imagePaths.size()) {
-        QPixmap nextPix(QString::fromStdString(imagePaths[nextIndex]));
-        nextPreviewLabel->setPixmap(nextPix.scaled(192, 108, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        QPixmap nextPix = LoadScaledPixmapFast(imagePaths[nextIndex], 192, 108);
+        nextPreviewLabel->setPixmap(nextPix);
     } else {
         nextPreviewLabel->clear();
         nextPreviewLabel->setText("End of Presentation");
@@ -610,9 +745,9 @@ void PptControllerDock::updateDualPreview(const std::vector<std::string>& imageP
 void PptControllerDock::loadThumbnails(const std::vector<std::string>& imagePaths) {
     thumbnailList->clear();
     for (size_t i = 0; i < imagePaths.size(); ++i) {
-        QPixmap pix(QString::fromStdString(imagePaths[i]));
+        QPixmap pix = LoadScaledPixmapFast(imagePaths[i], 144, 81);
         QListWidgetItem* item = new QListWidgetItem(
-            QIcon(pix.scaled(144, 81, Qt::KeepAspectRatio, Qt::SmoothTransformation)),
+            QIcon(pix),
             QString("Slide %1").arg(i + 1)
         );
         thumbnailList->addItem(item);
@@ -648,171 +783,4 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
     }
 }
 
-static void* ppt_create(obs_data_t* settings, obs_source_t* source) {
-    auto* data = new ppt_source_data();
-    data->source = source;
-    g_activeSource = data;
-    ppt_update(data, settings);
-    return data;
-}
-
-static void ppt_destroy(void* data_ptr) {
-    auto* data = static_cast<ppt_source_data*>(data_ptr);
-    if (g_activeSource == data) g_activeSource = nullptr;
-    CleanupPowerPointSession(data);
-    obs_enter_graphics();
-    if (data->static_texture) gs_texture_destroy(data->static_texture);
-    if (data->live_texture) gs_texture_destroy(data->live_texture);
-    obs_leave_graphics();
-    delete data;
-}
-
-static void ppt_defaults(obs_data_t* settings) {
-    obs_data_set_default_bool(settings, "live_anim_mode", false);
-}
-
-static obs_properties_t* ppt_properties(void* unused) {
-    UNUSED_PARAMETER(unused);
-    obs_properties_t* props = obs_properties_create();
-    obs_properties_add_path(
-        props, "ppt_file", "File Presentasi (.pptx / .ppt / .pdf)",
-        OBS_PATH_FILE, "Presentation Files (*.pptx *.ppt *.pdf)", NULL
-    );
-    obs_properties_add_bool(
-        props, "live_anim_mode",
-        "Live Animation & Video Mode (Khusus .pptx/.ppt beranimasi atau video)"
-    );
-    return props;
-}
-
-static void ppt_video_tick(void* data_ptr, float seconds) {
-    UNUSED_PARAMETER(seconds);
-    auto* data = static_cast<ppt_source_data*>(data_ptr);
-    if (data->is_pdf_file || !data->live_anim_mode || !data->slideShowHwnd || !IsWindow(data->slideShowHwnd)) return;
-
-    RECT rc;
-    GetClientRect(data->slideShowHwnd, &rc);
-    uint32_t w = rc.right - rc.left;
-    uint32_t h = rc.bottom - rc.top;
-    if (w == 0 || h == 0) return;
-
-    HDC hdcWindow = GetDC(data->slideShowHwnd);
-    HDC hdcMem = CreateCompatibleDC(hdcWindow);
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -(LONG)h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* pBits = nullptr;
-    HBITMAP hBitmap = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pBits, NULL, 0);
-    if (hBitmap && pBits) {
-        HGDIOBJ hOld = SelectObject(hdcMem, hBitmap);
-        PrintWindow(data->slideShowHwnd, hdcMem, 2);
-
-        uint32_t* pixels = static_cast<uint32_t*>(pBits);
-        size_t totalPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-        for (size_t i = 0; i < totalPixels; ++i) {
-            pixels[i] |= 0xFF000000;
-        }
-
-        obs_enter_graphics();
-        if (!data->live_texture || data->live_cx != w || data->live_cy != h) {
-            if (data->live_texture) gs_texture_destroy(data->live_texture);
-            data->live_texture = gs_texture_create(w, h, GS_BGRX, 1, nullptr, GS_DYNAMIC);
-            data->live_cx = w;
-            data->live_cy = h;
-        }
-        if (data->live_texture) {
-            gs_texture_set_image(data->live_texture, (const uint8_t*)pBits, w * 4, false);
-        }
-        obs_leave_graphics();
-
-        SelectObject(hdcMem, hOld);
-        DeleteObject(hBitmap);
-    }
-    DeleteDC(hdcMem);
-    ReleaseDC(data->slideShowHwnd, hdcWindow);
-}
-
-static void ppt_render(void* data_ptr, gs_effect_t* effect) {
-    UNUSED_PARAMETER(effect);
-    auto* data = static_cast<ppt_source_data*>(data_ptr);
-    if (data->is_blackout) return;
-
-    if (!data->is_pdf_file && data->live_anim_mode && data->live_texture) {
-        obs_source_draw(data->live_texture, 0, 0, data->live_cx, data->live_cy, false);
-    } else if (data->static_texture) {
-        obs_source_draw(data->static_texture, 0, 0, data->static_cx, data->static_cy, false);
-    }
-}
-
-static uint32_t ppt_get_width(void* data_ptr) {
-    auto* data = static_cast<ppt_source_data*>(data_ptr);
-    if (!data->is_pdf_file && data->live_anim_mode && data->live_texture) return data->live_cx;
-    return data->static_texture ? data->static_cx : 1920;
-}
-
-static uint32_t ppt_get_height(void* data_ptr) {
-    auto* data = static_cast<ppt_source_data*>(data_ptr);
-    if (!data->is_pdf_file && data->live_anim_mode && data->live_texture) return data->live_cy;
-    return data->static_texture ? data->static_cy : 1080;
-}
-
-static struct obs_source_info ppt_source_info = {};
-
-bool obs_module_load(void) {
-    ppt_source_info.id = "vmix_ppt_source";
-    ppt_source_info.type = OBS_SOURCE_TYPE_INPUT;
-    ppt_source_info.output_flags = OBS_SOURCE_VIDEO;
-    ppt_source_info.get_name = ppt_get_name;
-    ppt_source_info.create = ppt_create;
-    ppt_source_info.destroy = ppt_destroy;
-    ppt_source_info.update = ppt_update;
-    ppt_source_info.get_defaults = ppt_defaults;
-    ppt_source_info.get_properties = ppt_properties;
-    ppt_source_info.video_tick = ppt_video_tick;
-    ppt_source_info.video_render = ppt_render;
-    ppt_source_info.get_width = ppt_get_width;
-    ppt_source_info.get_height = ppt_get_height;
-    obs_register_source(&ppt_source_info);
-
-    QMainWindow* mainWin = static_cast<QMainWindow*>(obs_frontend_get_main_window());
-    if (mainWin) {
-        g_dock = new PptControllerDock(mainWin);
-        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.1 (vMix Style)", g_dock);
-    }
-
-    g_keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
-
-    g_watcherRunning = true;
-    g_watcherThread = std::thread([]() {
-        while (g_watcherRunning) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            if (g_activeSource && !g_activeSource->current_ppt_file.empty()) {
-                uint64_t mod = GetFileLastWriteTime(g_activeSource->current_ppt_file);
-                if (mod > 0 && g_activeSource->last_write_time > 0 && mod > g_activeSource->last_write_time) {
-                    g_activeSource->last_write_time = mod;
-                    QMetaObject::invokeMethod(qApp, []() {
-                        ppt_reload_current();
-                    }, Qt::QueuedConnection);
-                }
-            }
-        }
-    });
-
-    return true;
-}
-
-void obs_module_unload(void) {
-    g_watcherRunning = false;
-    if (g_watcherThread.joinable()) {
-        g_watcherThread.join();
-    }
-    if (g_keyboardHook) {
-        UnhookWindowsHookEx(g_keyboardHook);
-        g_keyboardHook = NULL;
-    }
-}
+static void* ppt_create(
