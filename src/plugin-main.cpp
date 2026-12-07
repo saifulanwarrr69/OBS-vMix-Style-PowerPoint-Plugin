@@ -8,7 +8,6 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QGroupBox>
 #include <QLabel>
 #include <QMainWindow>
 #include <QTimer>
@@ -20,16 +19,10 @@
 
 #include <windows.h>
 #include <oleauto.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Storage.h>
-#include <winrt/Windows.Storage.Streams.h>
-#include <winrt/Windows.Data.Pdf.h>
-
 #include <string>
 #include <vector>
 #include <filesystem>
 #include <algorithm>
-#include <mutex>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
@@ -90,14 +83,13 @@ struct ppt_source_data {
     qint64 last_modified_ms = 0;
     int current_index = 0;
     bool is_blackout = false;
-    bool live_anim_mode = true;
+    bool live_anim_mode = false;
     bool is_pdf_file = false;
 
     HWND slideShowHwnd = NULL;
     IDispatch* pApp = nullptr;
     IDispatch* pPres = nullptr;
     IDispatch* pSlideShowView = nullptr;
-    std::mutex mtx;
 };
 
 static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOLESTR ptName, int cArgs...) {
@@ -154,60 +146,6 @@ static void CleanupPowerPointSession(ppt_source_data* data) {
     data->slideShowHwnd = NULL;
 }
 
-// Render file PDF native menggunakan Windows.Data.Pdf (tanpa butuh MS Office/library eksternal)
-static std::vector<std::string> RenderPdfToPng(const std::wstring& wPdfPath, const std::wstring& outDir, std::string& outError) {
-    std::vector<std::string> results;
-    try {
-        winrt::init_apartment(winrt::apartment_type::single_threaded);
-    } catch (...) {
-        // Apartment sudah terinisialisasi di thread ini
-    }
-
-    try {
-        using namespace winrt::Windows::Storage;
-        using namespace winrt::Windows::Data::Pdf;
-
-        auto file = StorageFile::GetFileFromPathAsync(wPdfPath).get();
-        auto pdfDoc = PdfDocument::LoadFromFileAsync(file).get();
-        auto outFolder = StorageFolder::GetFolderFromPathAsync(outDir).get();
-
-        uint32_t pageCount = pdfDoc.PageCount();
-        for (uint32_t i = 0; i < pageCount; ++i) {
-            auto page = pdfDoc.GetPage(i);
-            auto size = page.Size();
-            PdfPageRenderOptions options;
-            options.DestinationWidth(1920);
-            if (size.Width > 0.0f) {
-                options.DestinationHeight(static_cast<uint32_t>(1920.0f * (size.Height / size.Width)));
-            }
-
-            std::wstring fileName = L"Slide" + std::to_wstring(i + 1) + L".png";
-            auto outFile = outFolder.CreateFileAsync(fileName, CreationCollisionOption::ReplaceExisting).get();
-            auto stream = outFile.OpenAsync(FileAccessMode::ReadWrite).get();
-            page.RenderToStreamAsync(stream, options).get();
-            stream.FlushAsync().get();
-            stream.Close();
-            page.Close();
-
-            std::wstring fullImgPath = outDir + L"\\" + fileName;
-            int ulen = WideCharToMultiByte(CP_UTF8, 0, fullImgPath.c_str(), -1, NULL, 0, NULL, NULL);
-            std::string uImg(ulen - 1, 0);
-            WideCharToMultiByte(CP_UTF8, 0, fullImgPath.c_str(), -1, &uImg[0], ulen, NULL, NULL);
-            results.push_back(uImg);
-        }
-    } catch (const winrt::hresult_error& ex) {
-        std::wstring wMsg = ex.message().c_str();
-        int ulen = WideCharToMultiByte(CP_UTF8, 0, wMsg.c_str(), -1, NULL, 0, NULL, NULL);
-        std::string uMsg(ulen - 1, 0);
-        WideCharToMultiByte(CP_UTF8, 0, wMsg.c_str(), -1, &uMsg[0], ulen, NULL, NULL);
-        outError = "Gagal merender PDF: " + uMsg;
-    } catch (...) {
-        outError = "Terjadi kesalahan saat membaca file PDF.";
-    }
-
-    return results;
-}
-
 static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const std::string& utf8FilePath, std::string& outError) {
     std::vector<std::string> results;
     if (utf8FilePath.empty()) {
@@ -228,6 +166,10 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
         return results;
     }
 
+    std::wstring ext = fsFile.extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+    data->is_pdf_file = (ext == L".pdf");
+
     CleanupPowerPointSession(data);
 
     wchar_t tempPath[MAX_PATH];
@@ -235,15 +177,6 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
     std::wstring outDir = std::wstring(tempPath) + L"obs_vmix_ppt_" + std::to_wstring(GetTickCount64());
     fs::create_directories(outDir);
 
-    // Deteksi ekstensi file (.pdf vs .ppt/.pptx)
-    std::wstring ext = fsFile.extension().wstring();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-    if (ext == L".pdf") {
-        data->is_pdf_file = true;
-        return RenderPdfToPng(wFilePath, outDir, outError);
-    }
-
-    data->is_pdf_file = false;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     CLSID clsid;
@@ -283,7 +216,6 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
                 vSlides.pdispVal->Release();
             }
 
-            // Export PNG untuk thumbnail dock & fallback warna akurat
             VARIANT argHeight, argWidth, argFilter, argPath;
             VariantInit(&argHeight); argHeight.vt = VT_I4;   argHeight.lVal = 1080;
             VariantInit(&argWidth);  argWidth.vt = VT_I4;    argWidth.lVal = 1920;
@@ -306,8 +238,7 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
                 }
             }
 
-            // Jalankan SlideShowSettings.Run() jika mode animasi aktif
-            if (data->live_anim_mode) {
+            if (!data->is_pdf_file && data->live_anim_mode) {
                 VARIANT vSSSettings; VariantInit(&vSSSettings);
                 if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vSSSettings, data->pPres, L"SlideShowSettings", 0)) && vSSSettings.pdispVal) {
                     VARIANT argShowType; VariantInit(&argShowType); argShowType.vt = VT_I4; argShowType.lVal = 2; // ppShowTypeWindow
@@ -329,11 +260,11 @@ static std::vector<std::string> LoadAndStartLivePpt(ppt_source_data* data, const
                     vSSSettings.pdispVal->Release();
                 }
             } else {
-                // Jika mode animasi dimatikan, tutup PowerPoint segera agar hemat RAM
                 CleanupPowerPointSession(data);
             }
         } else {
             outError = "PowerPoint gagal membuka file.";
+            CleanupPowerPointSession(data);
         }
 
         SysFreeString(argFileName.bstrVal);
@@ -463,24 +394,30 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
 
     QHBoxLayout* dualPreviewLayout = new QHBoxLayout();
 
-    QGroupBox* activeBox = new QGroupBox("ACTIVE (LIVE)");
-    QVBoxLayout* activeBoxLayout = new QVBoxLayout(activeBox);
+    QVBoxLayout* activeCol = new QVBoxLayout();
+    QLabel* activeTitle = new QLabel("ACTIVE (LIVE)");
+    activeTitle->setAlignment(Qt::AlignCenter);
+    activeTitle->setStyleSheet("font-weight: bold; color: #e74c3c;");
     activePreviewLabel = new QLabel("No Slide");
     activePreviewLabel->setFixedSize(192, 108);
     activePreviewLabel->setAlignment(Qt::AlignCenter);
     activePreviewLabel->setStyleSheet("background-color: #111; border: 2px solid #e74c3c; color: #aaa;");
-    activeBoxLayout->addWidget(activePreviewLabel, 0, Qt::AlignCenter);
+    activeCol->addWidget(activeTitle);
+    activeCol->addWidget(activePreviewLabel, 0, Qt::AlignCenter);
 
-    QGroupBox* nextBox = new QGroupBox("NEXT SLIDE (PREVIEW)");
-    QVBoxLayout* nextBoxLayout = new QVBoxLayout(nextBox);
+    QVBoxLayout* nextCol = new QVBoxLayout();
+    QLabel* nextTitle = new QLabel("NEXT SLIDE (PREVIEW)");
+    nextTitle->setAlignment(Qt::AlignCenter);
+    nextTitle->setStyleSheet("font-weight: bold; color: #2ecc71;");
     nextPreviewLabel = new QLabel("End of Deck");
     nextPreviewLabel->setFixedSize(192, 108);
     nextPreviewLabel->setAlignment(Qt::AlignCenter);
     nextPreviewLabel->setStyleSheet("background-color: #111; border: 2px solid #2ecc71; color: #aaa;");
-    nextBoxLayout->addWidget(nextPreviewLabel, 0, Qt::AlignCenter);
+    nextCol->addWidget(nextTitle);
+    nextCol->addWidget(nextPreviewLabel, 0, Qt::AlignCenter);
 
-    dualPreviewLayout->addWidget(activeBox);
-    dualPreviewLayout->addWidget(nextBox);
+    dualPreviewLayout->addLayout(activeCol);
+    dualPreviewLayout->addLayout(nextCol);
 
     statusLabel = new QLabel("Belum ada file PPT / PDF dimuat.");
 
@@ -628,7 +565,6 @@ static void ppt_destroy(void* data_ptr) {
 }
 
 static void ppt_defaults(obs_data_t* settings) {
-    // Default false agar warna 100% akurat & tajam dari export PNG, bisa dicentang jika butuh animasi/video
     obs_data_set_default_bool(settings, "live_anim_mode", false);
 }
 
@@ -673,7 +609,6 @@ static void ppt_video_tick(void* data_ptr, float seconds) {
         HGDIOBJ hOld = SelectObject(hdcMem, hBitmap);
         PrintWindow(data->slideShowHwnd, hdcMem, 2);
 
-        // Paksa Alpha byte (byte ke-4 setiap piksel BGRA) menjadi 0xFF agar warna tidak pudar/transparan di OBS
         uint32_t* pixels = static_cast<uint32_t*>(pBits);
         size_t totalPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
         for (size_t i = 0; i < totalPixels; ++i) {
@@ -681,7 +616,6 @@ static void ppt_video_tick(void* data_ptr, float seconds) {
         }
 
         obs_enter_graphics();
-        // Gunakan GS_BGRX agar kanal warna B-G-R & sRGB dirender akurat 100% sesuai Windows GDI/DirectX
         if (!data->live_texture || data->live_cx != w || data->live_cy != h) {
             if (data->live_texture) gs_texture_destroy(data->live_texture);
             data->live_texture = gs_texture_create(w, h, GS_BGRX, 1, nullptr, GS_DYNAMIC);
@@ -705,7 +639,6 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
     if (data->is_blackout) return;
 
-    // Gunakan obs_source_draw agar OBS menangani konversi warna sRGB secara akurat
     if (!data->is_pdf_file && data->live_anim_mode && data->live_texture) {
         obs_source_draw(data->live_texture, 0, 0, data->live_cx, data->live_cy, false);
     } else if (data->current_image.loaded) {
