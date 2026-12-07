@@ -13,6 +13,7 @@ add_library(obs-vmix-ppt MODULE
 
 target_include_directories(obs-vmix-ppt PRIVATE
     "${OBS_SRC_DIR}/libobs"
+    "${OBS_SRC_DIR}/frontend/api"
     "${OBS_SRC_DIR}/UI/obs-frontend-api"
 )
 
