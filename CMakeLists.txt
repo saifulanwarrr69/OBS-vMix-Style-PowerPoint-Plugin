@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(obs-vmix-ppt VERSION 1.1.0)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
@@ -26,7 +26,6 @@ target_link_libraries(obs-vmix-ppt PRIVATE
     oleaut32
     user32
     gdi32
-    windowsapp
 )
 
 set_target_properties(obs-vmix-ppt PROPERTIES PREFIX "")
