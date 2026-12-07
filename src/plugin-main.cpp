@@ -16,6 +16,9 @@
 #include <QApplication>
 #include <QKeyEvent>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <oleauto.h>
 #include <string>
@@ -402,7 +405,6 @@ void ppt_next_slide() {
     if (count == 0) return;
 
     if (!g_activeSource->is_pdf_file && g_activeSource->live_anim_mode && g_activeSource->pSlideShowView) {
-        // Kirim perintah Next ke PowerPoint SlideShow dan sinkronkan UI OBS ke slide berikutnya
         AutoWrap(DISPATCH_METHOD, NULL, g_activeSource->pSlideShowView, L"Next", 0);
         int nextIdx = std::min(curIdx + 1, (int)count - 1);
         std::vector<std::string> pathsCopy;
@@ -537,7 +539,6 @@ PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF C
     thumbnailList->setResizeMode(QListView::Adjust);
     thumbnailList->setSpacing(6);
 
-    // Pasang filter global di qApp & thumbnailList agar panah Kanan/Kiri/Atas/Bawah selalu +1/-1 slide
     qApp->installEventFilter(this);
     thumbnailList->installEventFilter(this);
 
@@ -567,7 +568,6 @@ bool PptControllerDock::eventFilter(QObject* watched, QEvent* event) {
     if (g_pointerEnabled && g_activeSource && (event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride)) {
         QKeyEvent* keyEvent = static_cast<QKeyEvent*>(event);
         int k = keyEvent->key();
-        // Tangkap Kanan/PageDown/Bawah -> Next Slide (+1), Kiri/PageUp/Atas -> Prev Slide (-1)
         if (k == Qt::Key_Right || k == Qt::Key_PageDown || (watched == thumbnailList && k == Qt::Key_Down)) {
             if (event->type() == QEvent::KeyPress) TriggerDebounceNav(true);
             event->accept();
