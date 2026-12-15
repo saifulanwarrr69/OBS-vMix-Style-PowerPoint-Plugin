@@ -2,7 +2,8 @@
 #include <obs-frontend-api.h>
 #include <util/platform.h>
 
-#include <QDockWidget>
+#include <QWidget>
+#include <QTabWidget>
 #include <QListWidget>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -15,6 +16,14 @@
 #include <QImageReader>
 #include <QApplication>
 #include <QKeyEvent>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QFile>
+#include <QDir>
+#include <QStandardPaths>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -49,6 +58,7 @@ static std::atomic<uint64_t> g_lastNavTick{0};
 void ppt_next_slide();
 void ppt_prev_slide();
 void ppt_reload_current();
+void ppt_switch_file(const std::string& utf8Path);
 
 static void TriggerDebounceNav(bool isNext) {
     uint64_t now = GetTickCount64();
@@ -76,9 +86,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
 }
 
-class PptControllerDock : public QDockWidget {
+// Menggunakan QWidget murni agar obs_frontend_add_dock_by_id tidak membuat double title bar
+class PptControllerWidget : public QWidget {
 public:
+    QTabWidget* tabWidget;
     QListWidget* thumbnailList;
+    QListWidget* playlistWidget;
     QLabel* statusLabel;
     QLabel* activePreviewLabel;
     QLabel* nextPreviewLabel;
@@ -86,7 +99,9 @@ public:
     QPushButton* btnBlackout;
     QPushButton* btnReload;
 
-    PptControllerDock(QWidget* parent = nullptr);
+    QStringList savedPlaylist;
+
+    PptControllerWidget(QWidget* parent = nullptr);
     bool eventFilter(QObject* watched, QEvent* event) override;
     void clearThumbnails();
     void appendThumbnail(const std::string& imagePath, int index);
@@ -94,9 +109,16 @@ public:
     void updateDualPreview(const std::vector<std::string>& imagePaths, int currentIndex);
     void setSelectedIndex(int index);
     void setStatusText(const QString& text);
+
+    void addFileToPlaylist(const QString& filePath, bool autoSave = true);
+    void removeSelectedPlaylistItem();
+    void clearPlaylist();
+    void refreshPlaylistUI(const QString& activePath = QString());
+    void savePlaylistToDisk();
+    void loadPlaylistFromDisk();
 };
 
-static PptControllerDock* g_dock = nullptr;
+static PptControllerWidget* g_dock = nullptr;
 
 struct ppt_source_data {
     obs_source_t* source;
@@ -195,7 +217,6 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
     if (!data->is_pdf_file && data->live_anim_mode && data->pSlideShowView) {
         VARIANT argReset; VariantInit(&argReset); argReset.vt = VT_I4; argReset.lVal = -1;
         VARIANT argSlideNum; VariantInit(&argSlideNum); argSlideNum.vt = VT_I4; argSlideNum.lVal = index + 1;
-        // Args di IDispatch::Invoke urutan terbalik (arg2 dulu, lalu arg1)
         AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"GotoSlide", 2, argReset, argSlideNum);
     }
 
@@ -214,7 +235,6 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
         obs_leave_graphics();
     }
 
-    // Sinkronkan juga semua instance duplikat yang membuka file yang sama
     {
         std::lock_guard<std::mutex> slock(g_sourcesMtx);
         for (auto* other : g_allSources) {
@@ -332,8 +352,9 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
         if (!firstDisplayed && nextPage > 1) QMetaObject::invokeMethod(qApp, [data]() { ppt_goto_slide(data, 0); }, Qt::QueuedConnection);
         if (g_dock) {
             int total = nextPage - 1;
-            QMetaObject::invokeMethod(g_dock, [data, total]() {
-                if (g_dock && total > 0) g_dock->setStatusText(QString("Slide %1 dari %2 | Auto-Sync ON").arg(data->current_index + 1).arg(total));
+            QString fname = QFileInfo(QString::fromStdString(data->current_ppt_file)).fileName();
+            QMetaObject::invokeMethod(g_dock, [data, total, fname]() {
+                if (g_dock && total > 0) g_dock->setStatusText(QString("Slide %1 dari %2 | %3 | Auto-Sync ON").arg(data->current_index + 1).arg(total).arg(fname));
                 else if (g_dock) g_dock->setStatusText("Error: Gagal membaca halaman PDF.");
             }, Qt::QueuedConnection);
         }
@@ -455,6 +476,13 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
     int savedIndex = preserveSlideIndex ? data->current_index : 0;
     uint64_t gen = ++g_loadGeneration;
 
+    if (g_dock) {
+        QString qFilePath = QString::fromStdString(data->current_ppt_file);
+        QMetaObject::invokeMethod(g_dock, [qFilePath]() {
+            if (g_dock) g_dock->addFileToPlaylist(qFilePath, true);
+        }, Qt::QueuedConnection);
+    }
+
     std::string winPathStr = data->current_ppt_file;
     std::replace(winPathStr.begin(), winPathStr.end(), '/', '\\');
     int wlen = MultiByteToWideChar(CP_UTF8, 0, winPathStr.c_str(), -1, NULL, 0);
@@ -509,66 +537,308 @@ void ppt_reload_current() {
     if (g_activeSource) PerformPptLoad(g_activeSource, true);
 }
 
-PptControllerDock::PptControllerDock(QWidget* parent) : QDockWidget("PPT & PDF Controller v1.1 (vMix Style)", parent) {
-    QWidget* container = new QWidget(this);
-    QVBoxLayout* mainLayout = new QVBoxLayout(container);
+void ppt_switch_file(const std::string& utf8Path) {
+    if (!g_activeSource || utf8Path.empty()) return;
+    obs_data_t* settings = obs_source_get_settings(g_activeSource->source);
+    if (settings) {
+        obs_data_set_string(settings, "ppt_file", utf8Path.c_str());
+        obs_source_update(g_activeSource->source, settings);
+        obs_data_release(settings);
+    } else {
+        g_activeSource->current_ppt_file = utf8Path;
+        PerformPptLoad(g_activeSource, false);
+    }
+    if (g_dock && g_dock->tabWidget) {
+        g_dock->tabWidget->setCurrentIndex(0);
+    }
+}
+
+static QString GetPlaylistStoragePath() {
+    QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    QDir().mkpath(configDir);
+    return configDir + "/obs-vmix-ppt-playlist.json";
+}
+
+PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
+    // Styling gelap modern menyerupai mockup v1.2
+    this->setStyleSheet(
+        "QWidget { background-color: #1e2024; color: #e2e8f0; font-family: 'Segoe UI', sans-serif; font-size: 12px; }"
+        "QLabel#statusBar { background-color: #272a30; border: 1px solid #3a3f47; border-radius: 4px; padding: 6px 8px; color: #cbd5e1; }"
+        "QTabWidget::pane { border: 1px solid #3a3f47; background-color: #1e2024; border-radius: 4px; top: -1px; }"
+        "QTabBar::tab { background-color: #272a30; color: #94a3b8; border: 1px solid #3a3f47; padding: 7px 14px; margin-right: 2px; border-top-left-radius: 5px; border-top-right-radius: 5px; font-weight: bold; }"
+        "QTabBar::tab:selected { background-color: #1e2024; color: #ffffff; border-bottom-color: #1e2024; }"
+        "QTabBar::tab:hover:!selected { background-color: #32363e; color: #e2e8f0; }"
+        "QListWidget { background-color: #23262b; border: none; outline: none; padding: 4px; }"
+        "QListWidget::item { background-color: #2b2f36; border: 2px solid #3a3f47; border-radius: 6px; padding: 4px; margin: 2px; color: #f8fafc; font-weight: bold; }"
+        "QListWidget::item:selected { border: 2px solid #3b82f6; background-color: #1e3a8a; color: #ffffff; }"
+        "QListWidget::item:hover:!selected { border: 2px solid #64748b; }"
+        "QPushButton { background-color: #363a42; border: 1px solid #4b5563; border-radius: 5px; padding: 7px 10px; font-weight: bold; color: #f1f5f9; }"
+        "QPushButton:hover { background-color: #464b55; }"
+        "QPushButton:pressed { background-color: #272a30; }"
+    );
+
+    QVBoxLayout* mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(8, 8, 8, 8);
+    mainLayout->setSpacing(8);
+
+    // 1. Dual Preview (ACTIVE & NEXT)
     QHBoxLayout* dualPreviewLayout = new QHBoxLayout();
+    dualPreviewLayout->setSpacing(10);
 
     QVBoxLayout* activeCol = new QVBoxLayout();
+    activeCol->setSpacing(4);
     QLabel* activeTitle = new QLabel("ACTIVE (LIVE)");
     activeTitle->setAlignment(Qt::AlignCenter);
-    activeTitle->setStyleSheet("font-weight: bold; color: #e74c3c;");
+    activeTitle->setStyleSheet("font-weight: bold; color: #ef4444; font-size: 11px; letter-spacing: 0.5px;");
     activePreviewLabel = new QLabel("No Slide");
     activePreviewLabel->setFixedSize(192, 108);
     activePreviewLabel->setAlignment(Qt::AlignCenter);
-    activePreviewLabel->setStyleSheet("background-color: #111; border: 2px solid #e74c3c; color: #aaa;");
-    activeCol->addWidget(activeTitle); activeCol->addWidget(activePreviewLabel, 0, Qt::AlignCenter);
+    activePreviewLabel->setStyleSheet("background-color: #111317; border: 2px solid #ef4444; border-radius: 4px; color: #94a3b8;");
+    activeCol->addWidget(activeTitle);
+    activeCol->addWidget(activePreviewLabel, 0, Qt::AlignCenter);
 
     QVBoxLayout* nextCol = new QVBoxLayout();
+    nextCol->setSpacing(4);
     QLabel* nextTitle = new QLabel("NEXT SLIDE (PREVIEW)");
     nextTitle->setAlignment(Qt::AlignCenter);
-    nextTitle->setStyleSheet("font-weight: bold; color: #2ecc71;");
+    nextTitle->setStyleSheet("font-weight: bold; color: #22c55e; font-size: 11px; letter-spacing: 0.5px;");
     nextPreviewLabel = new QLabel("End of Deck");
     nextPreviewLabel->setFixedSize(192, 108);
     nextPreviewLabel->setAlignment(Qt::AlignCenter);
-    nextPreviewLabel->setStyleSheet("background-color: #111; border: 2px solid #2ecc71; color: #aaa;");
-    nextCol->addWidget(nextTitle); nextCol->addWidget(nextPreviewLabel, 0, Qt::AlignCenter);
+    nextPreviewLabel->setStyleSheet("background-color: #111317; border: 2px solid #22c55e; border-radius: 4px; color: #94a3b8;");
+    nextCol->addWidget(nextTitle);
+    nextCol->addWidget(nextPreviewLabel, 0, Qt::AlignCenter);
 
-    dualPreviewLayout->addLayout(activeCol); dualPreviewLayout->addLayout(nextCol);
+    dualPreviewLayout->addLayout(activeCol);
+    dualPreviewLayout->addLayout(nextCol);
+
+    // 2. Status Bar Berbingkai
     statusLabel = new QLabel("Belum ada file PPT / PDF dimuat.");
+    statusLabel->setObjectName("statusBar");
+
+    // 3. Tab Widget (Slides Grid | Playlist / Decks)
+    tabWidget = new QTabWidget();
+
+    // --- Tab 1: Slides Grid ---
+    QWidget* slidesTab = new QWidget();
+    QVBoxLayout* slidesTabLayout = new QVBoxLayout(slidesTab);
+    slidesTabLayout->setContentsMargins(4, 4, 4, 4);
 
     thumbnailList = new QListWidget();
     thumbnailList->setViewMode(QListView::IconMode);
-    thumbnailList->setIconSize(QSize(144, 81));
+    thumbnailList->setIconSize(QSize(160, 90));
     thumbnailList->setResizeMode(QListView::Adjust);
     thumbnailList->setSpacing(6);
+    slidesTabLayout->addWidget(thumbnailList);
+
+    // --- Tab 2: Playlist / Decks ---
+    QWidget* playlistTab = new QWidget();
+    QVBoxLayout* playlistTabLayout = new QVBoxLayout(playlistTab);
+    playlistTabLayout->setContentsMargins(6, 6, 6, 6);
+    playlistTabLayout->setSpacing(6);
+
+    QLabel* playlistHint = new QLabel("Klik 2x file di bawah untuk langsung tampilkan ke OBS:");
+    playlistHint->setStyleSheet("color: #94a3b8; font-size: 11px;");
+
+    playlistWidget = new QListWidget();
+    playlistWidget->setAlternatingRowColors(false);
+
+    QHBoxLayout* playlistBtnRow = new QHBoxLayout();
+    playlistBtnRow->setSpacing(6);
+    QPushButton* btnAddFiles = new QPushButton("+ Tambah File");
+    QPushButton* btnDeleteFile = new QPushButton("Delete");
+    QPushButton* btnClearList = new QPushButton("Clear List");
+    btnAddFiles->setStyleSheet("background-color: #14532d; border: 1px solid #22c55e; color: #4ade80;");
+    btnClearList->setStyleSheet("background-color: #450a0a; border: 1px solid #ef4444; color: #f87171;");
+
+    playlistBtnRow->addWidget(btnAddFiles);
+    playlistBtnRow->addWidget(btnDeleteFile);
+    playlistBtnRow->addWidget(btnClearList);
+
+    playlistTabLayout->addWidget(playlistHint);
+    playlistTabLayout->addWidget(playlistWidget);
+    playlistTabLayout->addLayout(playlistBtnRow);
+
+    tabWidget->addTab(slidesTab, "Slides Grid");
+    tabWidget->addTab(playlistTab, "Playlist / Decks (0)");
 
     qApp->installEventFilter(this);
     thumbnailList->installEventFilter(this);
 
+    // 4. Tombol Kontrol Bawah
     QHBoxLayout* btnLayout = new QHBoxLayout();
+    btnLayout->setSpacing(6);
     QPushButton* btnPrev = new QPushButton("Prev");
     QPushButton* btnNext = new QPushButton("Next");
     btnReload = new QPushButton("Reload");
-    btnBlackout = new QPushButton("Blackout"); btnBlackout->setCheckable(true);
-    btnPointer = new QPushButton("Pointer: ON"); btnPointer->setCheckable(true); btnPointer->setChecked(true);
+    btnBlackout = new QPushButton("Blackout");
+    btnBlackout->setCheckable(true);
+    btnPointer = new QPushButton("Pointer: ON");
+    btnPointer->setCheckable(true);
+    btnPointer->setChecked(true);
+    btnPointer->setStyleSheet("background-color: #14532d; border: 1px solid #22c55e; color: #4ade80;");
 
-    btnLayout->addWidget(btnPrev); btnLayout->addWidget(btnNext); btnLayout->addWidget(btnReload);
-    btnLayout->addWidget(btnBlackout); btnLayout->addWidget(btnPointer);
+    btnLayout->addWidget(btnPrev);
+    btnLayout->addWidget(btnNext);
+    btnLayout->addWidget(btnReload);
+    btnLayout->addWidget(btnBlackout);
+    btnLayout->addWidget(btnPointer);
 
-    mainLayout->addLayout(dualPreviewLayout); mainLayout->addWidget(statusLabel);
-    mainLayout->addWidget(thumbnailList); mainLayout->addLayout(btnLayout);
-    setWidget(container);
+    mainLayout->addLayout(dualPreviewLayout);
+    mainLayout->addWidget(statusLabel);
+    mainLayout->addWidget(tabWidget);
+    mainLayout->addLayout(btnLayout);
 
-    connect(thumbnailList, &QListWidget::currentRowChanged, [](int row) { if (g_activeSource && row >= 0) ppt_goto_slide(g_activeSource, row); });
+    loadPlaylistFromDisk();
+
+    connect(thumbnailList, &QListWidget::currentRowChanged, [](int row) {
+        if (g_activeSource && row >= 0) ppt_goto_slide(g_activeSource, row);
+    });
     connect(btnNext, &QPushButton::clicked, []() { ppt_next_slide(); });
     connect(btnPrev, &QPushButton::clicked, []() { ppt_prev_slide(); });
     connect(btnReload, &QPushButton::clicked, []() { ppt_reload_current(); });
-    connect(btnBlackout, &QPushButton::toggled, [](bool checked) { if (g_activeSource) g_activeSource->is_blackout = checked; });
-    connect(btnPointer, &QPushButton::toggled, [this](bool checked) { g_pointerEnabled = checked; btnPointer->setText(checked ? "Pointer: ON" : "Pointer: OFF"); });
+    connect(btnBlackout, &QPushButton::toggled, [this](bool checked) {
+        if (g_activeSource) g_activeSource->is_blackout = checked;
+        btnBlackout->setStyleSheet(checked
+            ? "background-color: #7f1d1d; border: 1px solid #ef4444; color: #ffffff;"
+            : "");
+    });
+    connect(btnPointer, &QPushButton::toggled, [this](bool checked) {
+        g_pointerEnabled = checked;
+        btnPointer->setText(checked ? "Pointer: ON" : "Pointer: OFF");
+        btnPointer->setStyleSheet(checked
+            ? "background-color: #14532d; border: 1px solid #22c55e; color: #4ade80;"
+            : "background-color: #363a42; border: 1px solid #4b5563; color: #94a3b8;");
+    });
+
+    connect(btnAddFiles, &QPushButton::clicked, [this]() {
+        QStringList files = QFileDialog::getOpenFileNames(
+            this,
+            "Pilih Beberapa File Presentasi (PPT / PPTX / PDF)",
+            QString(),
+            "Presentation Files (*.pptx *.ppt *.pdf)"
+        );
+        if (!files.isEmpty()) {
+            for (const QString& f : files) {
+                addFileToPlaylist(f, false);
+            }
+            savePlaylistToDisk();
+            if (g_activeSource && g_activeSource->current_ppt_file.empty()) {
+                ppt_switch_file(files.first().toStdString());
+            }
+        }
+    });
+
+    connect(btnDeleteFile, &QPushButton::clicked, [this]() {
+        removeSelectedPlaylistItem();
+    });
+
+    connect(btnClearList, &QPushButton::clicked, [this]() {
+        clearPlaylist();
+    });
+
+    connect(playlistWidget, &QListWidget::itemDoubleClicked, [this](QListWidgetItem* item) {
+        if (!item) return;
+        QString path = item->data(Qt::UserRole).toString();
+        if (!path.isEmpty()) {
+            ppt_switch_file(path.toStdString());
+        }
+    });
 }
 
-bool PptControllerDock::eventFilter(QObject* watched, QEvent* event) {
+void PptControllerWidget::addFileToPlaylist(const QString& filePath, bool autoSave) {
+    QString normPath = QDir::fromNativeSeparators(filePath.trimmed());
+    if (normPath.isEmpty()) return;
+
+    bool exists = false;
+    for (const QString& existing : savedPlaylist) {
+        if (existing.compare(normPath, Qt::CaseInsensitive) == 0) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) {
+        savedPlaylist.append(normPath);
+        if (autoSave) savePlaylistToDisk();
+    }
+    refreshPlaylistUI(normPath);
+}
+
+void PptControllerWidget::removeSelectedPlaylistItem() {
+    int row = playlistWidget->currentRow();
+    if (row < 0 || row >= savedPlaylist.size()) return;
+    savedPlaylist.removeAt(row);
+    savePlaylistToDisk();
+    QString curActive = g_activeSource ? QString::fromStdString(g_activeSource->current_ppt_file) : QString();
+    refreshPlaylistUI(curActive);
+}
+
+void PptControllerWidget::clearPlaylist() {
+    savedPlaylist.clear();
+    savePlaylistToDisk();
+    refreshPlaylistUI();
+}
+
+void PptControllerWidget::refreshPlaylistUI(const QString& activePath) {
+    playlistWidget->clear();
+    QString normActive = QDir::fromNativeSeparators(activePath);
+    for (int i = 0; i < savedPlaylist.size(); ++i) {
+        const QString& p = savedPlaylist[i];
+        QFileInfo fi(p);
+        QString extTag = fi.suffix().toUpper();
+        bool isCurrent = (!normActive.isEmpty() && p.compare(normActive, Qt::CaseInsensitive) == 0);
+        QString label = QString("%1. [%2] %3%4")
+                            .arg(i + 1)
+                            .arg(extTag)
+                            .arg(fi.fileName())
+                            .arg(isCurrent ? "   (AKTIF)" : "");
+        QListWidgetItem* item = new QListWidgetItem(label);
+        item->setData(Qt::UserRole, p);
+        item->setToolTip(p);
+        if (isCurrent) {
+            item->setForeground(QColor("#4ade80"));
+        }
+        playlistWidget->addItem(item);
+    }
+    tabWidget->setTabText(1, QString("Playlist / Decks (%1)").arg(savedPlaylist.size()));
+}
+
+void PptControllerWidget::savePlaylistToDisk() {
+    QJsonArray arr;
+    for (const QString& p : savedPlaylist) {
+        arr.append(p);
+    }
+    QJsonObject root;
+    root["playlist"] = arr;
+    QFile file(GetPlaylistStoragePath());
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        file.close();
+    }
+}
+
+void PptControllerWidget::loadPlaylistFromDisk() {
+    QFile file(GetPlaylistStoragePath());
+    if (!file.open(QIODevice::ReadOnly)) {
+        refreshPlaylistUI();
+        return;
+    }
+    QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    file.close();
+    if (doc.isObject()) {
+        QJsonArray arr = doc.object().value("playlist").toArray();
+        savedPlaylist.clear();
+        for (const QJsonValue& val : arr) {
+            QString p = val.toString();
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                savedPlaylist.append(p);
+            }
+        }
+    }
+    refreshPlaylistUI();
+}
+
+bool PptControllerWidget::eventFilter(QObject* watched, QEvent* event) {
     if (g_pointerEnabled && g_activeSource && (event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride)) {
         QKeyEvent* keyEvent = static_cast<QKeyEvent*>(event);
         int k = keyEvent->key();
@@ -582,19 +852,19 @@ bool PptControllerDock::eventFilter(QObject* watched, QEvent* event) {
             return true;
         }
     }
-    return QDockWidget::eventFilter(watched, event);
+    return QWidget::eventFilter(watched, event);
 }
 
-void PptControllerDock::setStatusText(const QString& text) { statusLabel->setText(text); }
-void PptControllerDock::clearThumbnails() { thumbnailList->clear(); }
+void PptControllerWidget::setStatusText(const QString& text) { statusLabel->setText(text); }
+void PptControllerWidget::clearThumbnails() { thumbnailList->clear(); }
 
-void PptControllerDock::appendThumbnail(const std::string& imagePath, int index) {
-    QPixmap pix = LoadScaledPixmapFast(imagePath, 144, 81);
+void PptControllerWidget::appendThumbnail(const std::string& imagePath, int index) {
+    QPixmap pix = LoadScaledPixmapFast(imagePath, 160, 90);
     thumbnailList->addItem(new QListWidgetItem(QIcon(pix), QString("Slide %1").arg(index + 1)));
     statusLabel->setText(QString("Memuat halaman... (%1 slide siap)").arg(thumbnailList->count()));
 }
 
-void PptControllerDock::updateDualPreview(const std::vector<std::string>& imagePaths, int currentIndex) {
+void PptControllerWidget::updateDualPreview(const std::vector<std::string>& imagePaths, int currentIndex) {
     if (currentIndex >= 0 && currentIndex < (int)imagePaths.size()) {
         activePreviewLabel->setPixmap(LoadScaledPixmapFast(imagePaths[currentIndex], 192, 108));
     }
@@ -607,20 +877,22 @@ void PptControllerDock::updateDualPreview(const std::vector<std::string>& imageP
     }
 }
 
-void PptControllerDock::loadThumbnails(const std::vector<std::string>& imagePaths) {
+void PptControllerWidget::loadThumbnails(const std::vector<std::string>& imagePaths) {
     thumbnailList->clear();
     for (size_t i = 0; i < imagePaths.size(); ++i) {
-        QPixmap pix = LoadScaledPixmapFast(imagePaths[i], 144, 81);
+        QPixmap pix = LoadScaledPixmapFast(imagePaths[i], 160, 90);
         thumbnailList->addItem(new QListWidgetItem(QIcon(pix), QString("Slide %1").arg(i + 1)));
     }
-    statusLabel->setText(QString("Total Slide: %1 (Auto-Sync ON)").arg(imagePaths.size()));
+    QString fname = g_activeSource ? QFileInfo(QString::fromStdString(g_activeSource->current_ppt_file)).fileName() : "";
+    statusLabel->setText(QString("Slide 1 dari %1 | %2 | Auto-Sync ON").arg(imagePaths.size()).arg(fname));
 }
 
-void PptControllerDock::setSelectedIndex(int index) {
+void PptControllerWidget::setSelectedIndex(int index) {
     thumbnailList->blockSignals(true);
     thumbnailList->setCurrentRow(index);
     thumbnailList->blockSignals(false);
-    statusLabel->setText(QString("Slide %1 dari %2 | Auto-Sync ON").arg(index + 1).arg(thumbnailList->count()));
+    QString fname = g_activeSource ? QFileInfo(QString::fromStdString(g_activeSource->current_ppt_file)).fileName() : "";
+    statusLabel->setText(QString("Slide %1 dari %2 | %3 | Auto-Sync ON").arg(index + 1).arg(thumbnailList->count()).arg(fname));
 }
 
 static const char* ppt_get_name(void* unused) { UNUSED_PARAMETER(unused); return "PowerPoint / PDF Presentation (vMix Style)"; }
@@ -757,8 +1029,8 @@ bool obs_module_load(void) {
 
     QMainWindow* mainWin = static_cast<QMainWindow*>(obs_frontend_get_main_window());
     if (mainWin) {
-        g_dock = new PptControllerDock(mainWin);
-        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.1 (vMix Style)", g_dock);
+        g_dock = new PptControllerWidget(mainWin);
+        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.2 (vMix Style)", g_dock);
     }
 
     g_keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
