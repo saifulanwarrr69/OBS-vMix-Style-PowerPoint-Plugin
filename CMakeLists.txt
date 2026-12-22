@@ -13,10 +13,17 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 
 # Path SDK OBS manual sesuai setup GitHub Actions
 set(OBS_BIN_DIR "C:/obs-sdk/obs-bin/bin/64bit" CACHE PATH "Path to obs.lib and obs-frontend-api.lib")
+set(OBS_SRC_DIR "C:/obs-sdk/obs-studio" CACHE PATH "Path to OBS Studio source directory")
+
+# Otomatis arahkan ke subfolder bin/64bit jika workflow mengirim C:/obs-sdk/obs-bin
+if(NOT EXISTS "${OBS_BIN_DIR}/obs.lib" AND EXISTS "${OBS_BIN_DIR}/bin/64bit/obs.lib")
+    set(OBS_BIN_DIR "${OBS_BIN_DIR}/bin/64bit")
+endif()
+
 set(OBS_INCLUDE_DIRS
-    "C:/obs-sdk/obs-studio/libobs"
-    "C:/obs-sdk/obs-studio/UI/obs-frontend-api"
-    "C:/obs-sdk/obs-studio/frontend/api"
+    "${OBS_SRC_DIR}/libobs"
+    "${OBS_SRC_DIR}/UI/obs-frontend-api"
+    "${OBS_SRC_DIR}/frontend/api"
 )
 
 add_library(${CMAKE_PROJECT_NAME} MODULE
