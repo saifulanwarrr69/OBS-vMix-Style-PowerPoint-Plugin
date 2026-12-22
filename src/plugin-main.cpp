@@ -6,6 +6,7 @@
 #include <QTabWidget>
 #include <QListWidget>
 #include <QPushButton>
+#include <QCheckBox>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -24,6 +25,7 @@
 #include <QFile>
 #include <QDir>
 #include <QStandardPaths>
+#include <QTimer>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -61,6 +63,7 @@ void ppt_prev_slide();
 void ppt_reload_current();
 void ppt_switch_file(const std::string& utf8Path);
 void ppt_clear_active_source();
+void ppt_video_control(const wchar_t* action); // L"Play", L"Pause", L"Stop"
 
 static void TriggerDebounceNav(bool isNext) {
     uint64_t now = GetTickCount64();
@@ -88,7 +91,6 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
 }
 
-// Menggunakan QWidget murni agar obs_frontend_add_dock_by_id tidak membuat double title bar
 class PptControllerWidget : public QWidget {
 public:
     QTabWidget* tabWidget;
@@ -101,16 +103,25 @@ public:
     QPushButton* btnBlackout;
     QPushButton* btnReload;
 
+    // Bar Kontrol Video (hanya tampil jika slide aktif terdeteksi memiliki video)
+    QWidget* videoControlBar;
+    QPushButton* btnVideoPlay;
+    QPushButton* btnVideoPause;
+    QPushButton* btnVideoStop;
+    QCheckBox* chkAutoPlayVideo;
+
     QStringList savedPlaylist;
 
     PptControllerWidget(QWidget* parent = nullptr);
     bool eventFilter(QObject* watched, QEvent* event) override;
     void clearThumbnails();
     void appendThumbnail(const std::string& imagePath, int index);
-    void loadThumbnails(const std::vector<std::string>& imagePaths);
+    void loadThumbnails(const std::vector<std::string>& imagePaths, const std::vector<bool>& hasVideo);
     void updateDualPreview(const std::vector<std::string>& imagePaths, int currentIndex);
     void setSelectedIndex(int index);
     void setStatusText(const QString& text);
+    void setVideoBarVisible(bool visible);
+    void setAutoPlayChecked(bool checked);
 
     void addFileToPlaylist(const QString& filePath, bool autoSave = true);
     void removeSelectedPlaylistItem();
@@ -133,12 +144,16 @@ struct ppt_source_data {
     uint32_t live_cy = 1080;
 
     std::vector<std::string> slide_paths;
+    std::vector<bool> slide_has_video;
+    std::vector<std::vector<IDispatch*>> slide_video_shapes;
     std::mutex paths_mtx;
+
     std::string current_ppt_file;
     uint64_t last_write_time = 0;
     int current_index = 0;
     bool is_blackout = false;
     bool live_anim_mode = false;
+    bool auto_play_video = true;
     bool is_pdf_file = false;
 
     HWND slideShowHwnd = NULL;
@@ -191,7 +206,6 @@ static std::wstring GetCacheDirForFile(const std::string& utf8Path, uint64_t mod
 
     std::wstring cacheDir = std::wstring(tempPath) + L"obs_vmix_ppt_cache\\" + folderName;
 
-    // Cek meta.txt: jika file asli sudah diedit (modTime berubah), bersihkan cache lama
     fs::path metaFile = fs::path(cacheDir) / L"meta.txt";
     std::string expectedMeta = std::to_string(modTime);
     if (fs::exists(metaFile)) {
@@ -267,18 +281,61 @@ static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOL
     return hr;
 }
 
+static void ReleaseVideoShapes(ppt_source_data* data) {
+    if (!data) return;
+    std::lock_guard<std::mutex> lock(data->paths_mtx);
+    for (auto& vec : data->slide_video_shapes) {
+        for (IDispatch* pShape : vec) {
+            if (pShape) pShape->Release();
+        }
+    }
+    data->slide_video_shapes.clear();
+}
+
 static void CleanupPowerPointSession(ppt_source_data* data) {
     if (!data) return;
+    ReleaseVideoShapes(data);
     if (data->pSlideShowView) { AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"Exit", 0); data->pSlideShowView->Release(); data->pSlideShowView = nullptr; }
     if (data->pPres) { AutoWrap(DISPATCH_METHOD, NULL, data->pPres, L"Close", 0); data->pPres->Release(); data->pPres = nullptr; }
     if (data->pApp) { AutoWrap(DISPATCH_METHOD, NULL, data->pApp, L"Quit", 0); data->pApp->Release(); data->pApp = nullptr; }
     data->slideShowHwnd = NULL;
 }
 
+// Memanggil Play / Pause / Stop pada shape video di slide aktif lewat SlideShowView.Player
+void ppt_video_control(const wchar_t* action) {
+    if (!g_activeSource || g_activeSource->is_pdf_file || !g_activeSource->live_anim_mode) return;
+    if (!g_activeSource->pSlideShowView) return;
+
+    std::vector<IDispatch*> shapesCopy;
+    {
+        std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx);
+        int idx = g_activeSource->current_index;
+        if (idx >= 0 && idx < (int)g_activeSource->slide_video_shapes.size()) {
+            shapesCopy = g_activeSource->slide_video_shapes[idx];
+        }
+    }
+
+    for (IDispatch* pShape : shapesCopy) {
+        if (!pShape) continue;
+        VARIANT argShape;
+        VariantInit(&argShape);
+        argShape.vt = VT_DISPATCH;
+        argShape.pdispVal = pShape;
+
+        VARIANT vPlayer;
+        VariantInit(&vPlayer);
+        if (SUCCEEDED(AutoWrap(DISPATCH_METHOD, &vPlayer, g_activeSource->pSlideShowView, L"Player", 1, argShape)) && vPlayer.pdispVal) {
+            AutoWrap(DISPATCH_METHOD, NULL, vPlayer.pdispVal, action, 0);
+            vPlayer.pdispVal->Release();
+        }
+    }
+}
+
 static void ppt_goto_slide(ppt_source_data* data, int index) {
     if (!data) return;
     std::string targetPath;
     std::vector<std::string> pathsCopy;
+    bool hasVideo = false;
     {
         std::lock_guard<std::mutex> lock(data->paths_mtx);
         if (data->slide_paths.empty()) return;
@@ -286,12 +343,22 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
         data->current_index = index;
         targetPath = data->slide_paths[index];
         pathsCopy = data->slide_paths;
+        if (index < (int)data->slide_has_video.size()) {
+            hasVideo = data->slide_has_video[index];
+        }
     }
 
     if (!data->is_pdf_file && data->live_anim_mode && data->pSlideShowView) {
         VARIANT argReset; VariantInit(&argReset); argReset.vt = VT_I4; argReset.lVal = -1;
         VARIANT argSlideNum; VariantInit(&argSlideNum); argSlideNum.vt = VT_I4; argSlideNum.lVal = index + 1;
         AutoWrap(DISPATCH_METHOD, NULL, data->pSlideShowView, L"GotoSlide", 2, argReset, argSlideNum);
+
+        if (hasVideo && data->auto_play_video) {
+            // Beri jeda singkat 250ms agar transisi slide selesai sebelum memutar video
+            QTimer::singleShot(250, qApp, []() {
+                ppt_video_control(L"Play");
+            });
+        }
     }
 
     QImage img(QString::fromStdString(targetPath));
@@ -337,6 +404,7 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
     if (g_dock && g_activeSource == data) {
         g_dock->setSelectedIndex(index);
         g_dock->updateDualPreview(pathsCopy, index);
+        g_dock->setVideoBarVisible(hasVideo);
     }
 }
 
@@ -383,8 +451,12 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
         return;
     }
 
-    { std::lock_guard<std::mutex> lock(data->paths_mtx); data->slide_paths.clear(); }
-    if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->clearThumbnails(); }, Qt::QueuedConnection);
+    {
+        std::lock_guard<std::mutex> lock(data->paths_mtx);
+        data->slide_paths.clear();
+        data->slide_has_video.clear();
+    }
+    if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->clearThumbnails(); g_dock->setVideoBarVisible(false); }, Qt::QueuedConnection);
 
     int nextPage = 1;
     bool firstDisplayed = false;
@@ -397,7 +469,11 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
             std::string uImg(ulen - 1, 0);
             WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
             int idx = nextPage - 1;
-            { std::lock_guard<std::mutex> lock(data->paths_mtx); data->slide_paths.push_back(uImg); }
+            {
+                std::lock_guard<std::mutex> lock(data->paths_mtx);
+                data->slide_paths.push_back(uImg);
+                data->slide_has_video.push_back(false);
+            }
 
             if (g_dock) QMetaObject::invokeMethod(g_dock, [uImg, idx]() { if (g_dock) g_dock->appendThumbnail(uImg, idx); }, Qt::QueuedConnection);
 
@@ -435,8 +511,18 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
     }
 }
 
-static std::vector<std::string> LoadPowerPointCom(ppt_source_data* data, const std::wstring& wFilePath, const std::wstring& outDir, std::string& outError) {
+static std::vector<std::string> LoadPowerPointCom(
+    ppt_source_data* data,
+    const std::wstring& wFilePath,
+    const std::wstring& outDir,
+    std::string& outError,
+    std::vector<bool>& outHasVideo,
+    std::vector<std::vector<IDispatch*>>& outVideoShapes)
+{
     std::vector<std::string> results;
+    outHasVideo.clear();
+    outVideoShapes.clear();
+
     CleanupPowerPointSession(data);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -467,20 +553,71 @@ static std::vector<std::string> LoadPowerPointCom(ppt_source_data* data, const s
             int count = 0;
             VARIANT vSlides; VariantInit(&vSlides);
             if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vSlides, data->pPres, L"Slides", 0)) && vSlides.pdispVal) {
+                IDispatch* pSlides = vSlides.pdispVal;
                 VARIANT vCount; VariantInit(&vCount);
-                if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCount, vSlides.pdispVal, L"Count", 0))) count = vCount.lVal;
-                vSlides.pdispVal->Release();
+                if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vCount, pSlides, L"Count", 0))) {
+                    count = vCount.lVal;
+                }
+
+                // Deteksi video di setiap slide (msoMedia = 16, ppMediaTypeMovie = 3)
+                outHasVideo.resize(count, false);
+                outVideoShapes.resize(count);
+                for (int s = 1; s <= count; ++s) {
+                    VARIANT argS; VariantInit(&argS); argS.vt = VT_I4; argS.lVal = s;
+                    VARIANT vSlide; VariantInit(&vSlide);
+                    if (SUCCEEDED(AutoWrap(DISPATCH_METHOD, &vSlide, pSlides, L"Item", 1, argS)) && vSlide.pdispVal) {
+                        IDispatch* pSlide = vSlide.pdispVal;
+                        VARIANT vShapes; VariantInit(&vShapes);
+                        if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vShapes, pSlide, L"Shapes", 0)) && vShapes.pdispVal) {
+                            IDispatch* pShapes = vShapes.pdispVal;
+                            VARIANT vShapeCount; VariantInit(&vShapeCount);
+                            if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vShapeCount, pShapes, L"Count", 0))) {
+                                int sc = vShapeCount.lVal;
+                                for (int k = 1; k <= sc; ++k) {
+                                    VARIANT argK; VariantInit(&argK); argK.vt = VT_I4; argK.lVal = k;
+                                    VARIANT vShape; VariantInit(&vShape);
+                                    if (SUCCEEDED(AutoWrap(DISPATCH_METHOD, &vShape, pShapes, L"Item", 1, argK)) && vShape.pdispVal) {
+                                        IDispatch* pShape = vShape.pdispVal;
+                                        VARIANT vType; VariantInit(&vType);
+                                        bool isVideo = false;
+                                        if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vType, pShape, L"Type", 0)) && vType.lVal == 16) {
+                                            VARIANT vMediaType; VariantInit(&vMediaType);
+                                            if (SUCCEEDED(AutoWrap(DISPATCH_PROPERTYGET, &vMediaType, pShape, L"MediaType", 0)) && vMediaType.lVal == 3) {
+                                                isVideo = true;
+                                            }
+                                        }
+                                        if (isVideo) {
+                                            outHasVideo[s - 1] = true;
+                                            if (data->live_anim_mode) {
+                                                pShape->AddRef();
+                                                outVideoShapes[s - 1].push_back(pShape);
+                                            }
+                                        }
+                                        pShape->Release();
+                                    }
+                                }
+                            }
+                            pShapes->Release();
+                        }
+                        pSlide->Release();
+                    }
+                }
+                pSlides->Release();
             }
 
-            VARIANT aH, aWd, aFl, aP;
-            VariantInit(&aH); aH.vt = VT_I4; aH.lVal = 1080;
-            VariantInit(&aWd); aWd.vt = VT_I4; aWd.lVal = 1920;
-            VariantInit(&aFl); aFl.vt = VT_BSTR; aFl.bstrVal = SysAllocString(L"PNG");
-            VariantInit(&aP); aP.vt = VT_BSTR; aP.bstrVal = SysAllocString(outDir.c_str());
-            HRESULT hr = AutoWrap(DISPATCH_METHOD, NULL, data->pPres, L"Export", 4, aH, aWd, aFl, aP);
-            SysFreeString(aFl.bstrVal); SysFreeString(aP.bstrVal);
+            // Export PNG ke folder cache jika file Slide1.PNG belum ada
+            bool needExport = !fs::exists(fs::path(outDir + L"\\Slide1.PNG"));
+            if (needExport) {
+                VARIANT aH, aWd, aFl, aP;
+                VariantInit(&aH); aH.vt = VT_I4; aH.lVal = 1080;
+                VariantInit(&aWd); aWd.vt = VT_I4; aWd.lVal = 1920;
+                VariantInit(&aFl); aFl.vt = VT_BSTR; aFl.bstrVal = SysAllocString(L"PNG");
+                VariantInit(&aP); aP.vt = VT_BSTR; aP.bstrVal = SysAllocString(outDir.c_str());
+                AutoWrap(DISPATCH_METHOD, NULL, data->pPres, L"Export", 4, aH, aWd, aFl, aP);
+                SysFreeString(aFl.bstrVal); SysFreeString(aP.bstrVal);
+            }
 
-            if (SUCCEEDED(hr) && count > 0) {
+            if (count > 0) {
                 for (int i = 1; i <= count; ++i) {
                     std::wstring wImg = outDir + L"\\Slide" + std::to_wstring(i) + L".PNG";
                     if (fs::exists(fs::path(wImg))) {
@@ -511,6 +648,11 @@ static std::vector<std::string> LoadPowerPointCom(ppt_source_data* data, const s
                     vSSS.pdispVal->Release();
                 }
             } else {
+                // Lepas ref shape video jika mode live anim mati
+                for (auto& vec : outVideoShapes) {
+                    for (IDispatch* pS : vec) if (pS) pS->Release();
+                    vec.clear();
+                }
                 CleanupPowerPointSession(data);
             }
         } else {
@@ -576,30 +718,32 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
 
     std::wstring outDir = GetCacheDirForFile(data->current_ppt_file, data->last_write_time);
 
-    // 1. Cek cache dulu! Jika PNG sudah ada & Live Animation OFF, muat instan tanpa convert ulang
+    // 1. Jika cache sudah ada & Live Animation OFF (atau file PDF), muat instan tanpa convert ulang
     auto cachedPaths = LoadCachedSlides(outDir);
     if (!cachedPaths.empty() && (!data->live_anim_mode || data->is_pdf_file)) {
         CleanupPowerPointSession(data);
+        std::vector<bool> emptyVideo(cachedPaths.size(), false);
         {
             std::lock_guard<std::mutex> lock(data->paths_mtx);
             data->slide_paths = cachedPaths;
+            data->slide_has_video = emptyVideo;
         }
         if (savedIndex >= (int)cachedPaths.size()) savedIndex = 0;
         ppt_goto_slide(data, savedIndex);
         if (g_dock) {
-            QMetaObject::invokeMethod(g_dock, [cachedPaths, savedIndex]() {
-                g_dock->loadThumbnails(cachedPaths);
+            QMetaObject::invokeMethod(g_dock, [cachedPaths, emptyVideo, savedIndex]() {
+                g_dock->loadThumbnails(cachedPaths, emptyVideo);
                 g_dock->setSelectedIndex(savedIndex);
                 g_dock->updateDualPreview(cachedPaths, savedIndex);
+                g_dock->setVideoBarVisible(false);
             }, Qt::QueuedConnection);
         }
         return;
     }
 
-    // 2. Jika belum ada di cache, buat folder dan jalankan convert/render
+    // 2. Belum ada di cache atau Live Animation Mode ON -> jalankan proses
     fs::create_directories(outDir);
-
-    if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->setStatusText("Memuat halaman pertama..."); }, Qt::QueuedConnection);
+    if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->setStatusText("Memuat slide & mendeteksi video..."); }, Qt::QueuedConnection);
 
     if (data->is_pdf_file) {
         CleanupPowerPointSession(data);
@@ -610,16 +754,25 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
     }
 
     std::string errMsg;
-    auto paths = LoadPowerPointCom(data, wFilePath, outDir, errMsg);
+    std::vector<bool> hasVideo;
+    std::vector<std::vector<IDispatch*>> videoShapes;
+    auto paths = LoadPowerPointCom(data, wFilePath, outDir, errMsg, hasVideo, videoShapes);
     if (!paths.empty()) {
-        { std::lock_guard<std::mutex> lock(data->paths_mtx); data->slide_paths = paths; }
+        {
+            std::lock_guard<std::mutex> lock(data->paths_mtx);
+            data->slide_paths = paths;
+            data->slide_has_video = hasVideo;
+            data->slide_video_shapes = std::move(videoShapes);
+        }
         if (savedIndex >= (int)paths.size()) savedIndex = 0;
         ppt_goto_slide(data, savedIndex);
         if (g_dock) {
-            QMetaObject::invokeMethod(g_dock, [paths, savedIndex]() {
-                g_dock->loadThumbnails(paths);
+            QMetaObject::invokeMethod(g_dock, [paths, hasVideo, savedIndex]() {
+                g_dock->loadThumbnails(paths, hasVideo);
                 g_dock->setSelectedIndex(savedIndex);
                 g_dock->updateDualPreview(paths, savedIndex);
+                bool curHasVid = (savedIndex < (int)hasVideo.size()) ? hasVideo[savedIndex] : false;
+                g_dock->setVideoBarVisible(curHasVid);
             }, Qt::QueuedConnection);
         }
     } else if (g_dock) {
@@ -657,6 +810,7 @@ void ppt_clear_active_source() {
         {
             std::lock_guard<std::mutex> plock(data->paths_mtx);
             data->slide_paths.clear();
+            data->slide_has_video.clear();
             data->current_index = 0;
         }
         data->current_ppt_file.clear();
@@ -676,6 +830,7 @@ void ppt_clear_active_source() {
 
     if (g_dock) {
         g_dock->clearThumbnails();
+        g_dock->setVideoBarVisible(false);
         g_dock->activePreviewLabel->clear();
         g_dock->activePreviewLabel->setText("No Slide");
         g_dock->nextPreviewLabel->clear();
@@ -705,6 +860,7 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
         "QPushButton { background-color: #363a42; border: 1px solid #4b5563; border-radius: 5px; padding: 7px 10px; font-weight: bold; color: #f1f5f9; }"
         "QPushButton:hover { background-color: #464b55; }"
         "QPushButton:pressed { background-color: #272a30; }"
+        "QCheckBox { spacing: 5px; font-weight: bold; color: #cbd5e1; }"
     );
 
     QVBoxLayout* mainLayout = new QVBoxLayout(this);
@@ -746,10 +902,37 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     statusLabel = new QLabel("Belum ada file PPT / PDF dimuat.");
     statusLabel->setObjectName("statusBar");
 
-    // 3. Tab Widget (Slides Grid | Playlist / Decks)
+    // 3. Bar Kontrol Video (otomatis tampil hanya di slide bervideo)
+    videoControlBar = new QWidget();
+    videoControlBar->setStyleSheet("background-color: #1e293b; border: 1px solid #3b82f6; border-radius: 5px;");
+    QHBoxLayout* videoBarLayout = new QHBoxLayout(videoControlBar);
+    videoBarLayout->setContentsMargins(8, 5, 8, 5);
+    videoBarLayout->setSpacing(6);
+
+    QLabel* vidLabel = new QLabel("VIDEO:");
+    vidLabel->setStyleSheet("border: none; color: #60a5fa; font-weight: bold; font-size: 11px;");
+    btnVideoPlay = new QPushButton("Play");
+    btnVideoPause = new QPushButton("Pause");
+    btnVideoStop = new QPushButton("Stop");
+    chkAutoPlayVideo = new QCheckBox("Auto-Play");
+    chkAutoPlayVideo->setChecked(true);
+    chkAutoPlayVideo->setStyleSheet("border: none;");
+
+    btnVideoPlay->setStyleSheet("background-color: #14532d; border: 1px solid #22c55e; color: #4ade80; padding: 4px 10px;");
+    btnVideoPause->setStyleSheet("background-color: #422006; border: 1px solid #eab308; color: #fde047; padding: 4px 10px;");
+    btnVideoStop->setStyleSheet("background-color: #450a0a; border: 1px solid #ef4444; color: #f87171; padding: 4px 10px;");
+
+    videoBarLayout->addWidget(vidLabel);
+    videoBarLayout->addWidget(btnVideoPlay);
+    videoBarLayout->addWidget(btnVideoPause);
+    videoBarLayout->addWidget(btnVideoStop);
+    videoBarLayout->addStretch();
+    videoBarLayout->addWidget(chkAutoPlayVideo);
+    videoControlBar->setVisible(false);
+
+    // 4. Tab Widget (Slides Grid | Playlist / Decks)
     tabWidget = new QTabWidget();
 
-    // --- Tab 1: Slides Grid ---
     QWidget* slidesTab = new QWidget();
     QVBoxLayout* slidesTabLayout = new QVBoxLayout(slidesTab);
     slidesTabLayout->setContentsMargins(4, 4, 4, 4);
@@ -761,7 +944,6 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     thumbnailList->setSpacing(6);
     slidesTabLayout->addWidget(thumbnailList);
 
-    // --- Tab 2: Playlist / Decks ---
     QWidget* playlistTab = new QWidget();
     QVBoxLayout* playlistTabLayout = new QVBoxLayout(playlistTab);
     playlistTabLayout->setContentsMargins(6, 6, 6, 6);
@@ -798,7 +980,7 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     qApp->installEventFilter(this);
     thumbnailList->installEventFilter(this);
 
-    // 4. Tombol Kontrol Bawah
+    // 5. Tombol Kontrol Bawah
     QHBoxLayout* btnLayout = new QHBoxLayout();
     btnLayout->setSpacing(6);
     QPushButton* btnPrev = new QPushButton("Prev");
@@ -819,6 +1001,7 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
 
     mainLayout->addLayout(dualPreviewLayout);
     mainLayout->addWidget(statusLabel);
+    mainLayout->addWidget(videoControlBar);
     mainLayout->addWidget(tabWidget);
     mainLayout->addLayout(btnLayout);
 
@@ -844,6 +1027,21 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
             : "background-color: #363a42; border: 1px solid #4b5563; color: #94a3b8;");
     });
 
+    // Koneksi Bar Kontrol Video
+    connect(btnVideoPlay, &QPushButton::clicked, []() { ppt_video_control(L"Play"); });
+    connect(btnVideoPause, &QPushButton::clicked, []() { ppt_video_control(L"Pause"); });
+    connect(btnVideoStop, &QPushButton::clicked, []() { ppt_video_control(L"Stop"); });
+    connect(chkAutoPlayVideo, &QCheckBox::toggled, [](bool checked) {
+        if (g_activeSource) {
+            g_activeSource->auto_play_video = checked;
+            obs_data_t* settings = obs_source_get_settings(g_activeSource->source);
+            if (settings) {
+                obs_data_set_bool(settings, "auto_play_video", checked);
+                obs_data_release(settings);
+            }
+        }
+    });
+
     connect(btnAddFiles, &QPushButton::clicked, [this]() {
         QStringList files = QFileDialog::getOpenFileNames(
             this,
@@ -862,17 +1060,9 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
         }
     });
 
-    connect(btnDeleteFile, &QPushButton::clicked, [this]() {
-        removeSelectedPlaylistItem();
-    });
-
-    connect(btnClearList, &QPushButton::clicked, [this]() {
-        clearPlaylist();
-    });
-
-    connect(btnClearCache, &QPushButton::clicked, [this]() {
-        clearAllCache();
-    });
+    connect(btnDeleteFile, &QPushButton::clicked, [this]() { removeSelectedPlaylistItem(); });
+    connect(btnClearList, &QPushButton::clicked, [this]() { clearPlaylist(); });
+    connect(btnClearCache, &QPushButton::clicked, [this]() { clearAllCache(); });
 
     connect(playlistWidget, &QListWidget::itemDoubleClicked, [this](QListWidgetItem* item) {
         if (!item) return;
@@ -881,6 +1071,20 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
             ppt_switch_file(path.toStdString());
         }
     });
+}
+
+void PptControllerWidget::setVideoBarVisible(bool visible) {
+    if (videoControlBar) {
+        videoControlBar->setVisible(visible);
+    }
+}
+
+void PptControllerWidget::setAutoPlayChecked(bool checked) {
+    if (chkAutoPlayVideo) {
+        chkAutoPlayVideo->blockSignals(true);
+        chkAutoPlayVideo->setChecked(checked);
+        chkAutoPlayVideo->blockSignals(false);
+    }
 }
 
 void PptControllerWidget::addFileToPlaylist(const QString& filePath, bool autoSave) {
@@ -1034,11 +1238,13 @@ void PptControllerWidget::updateDualPreview(const std::vector<std::string>& imag
     }
 }
 
-void PptControllerWidget::loadThumbnails(const std::vector<std::string>& imagePaths) {
+void PptControllerWidget::loadThumbnails(const std::vector<std::string>& imagePaths, const std::vector<bool>& hasVideo) {
     thumbnailList->clear();
     for (size_t i = 0; i < imagePaths.size(); ++i) {
         QPixmap pix = LoadScaledPixmapFast(imagePaths[i], 160, 90);
-        thumbnailList->addItem(new QListWidgetItem(QIcon(pix), QString("Slide %1").arg(i + 1)));
+        bool vid = (i < hasVideo.size()) ? hasVideo[i] : false;
+        QString label = vid ? QString("Slide %1 [VID]").arg(i + 1) : QString("Slide %1").arg(i + 1);
+        thumbnailList->addItem(new QListWidgetItem(QIcon(pix), label));
     }
     QString fname = g_activeSource ? QFileInfo(QString::fromStdString(g_activeSource->current_ppt_file)).fileName() : "";
     statusLabel->setText(QString("Slide 1 dari %1 | %2 | Auto-Sync ON").arg(imagePaths.size()).arg(fname));
@@ -1058,9 +1264,17 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
     const char* file = obs_data_get_string(settings, "ppt_file");
     bool animMode = obs_data_get_bool(settings, "live_anim_mode");
+    bool autoPlay = obs_data_get_bool(settings, "auto_play_video");
+
     bool fileChanged = (file && *file && data->current_ppt_file != file);
     bool modeChanged = (data->live_anim_mode != animMode);
     data->live_anim_mode = animMode;
+    data->auto_play_video = autoPlay;
+
+    if (g_dock && g_activeSource == data) {
+        g_dock->setAutoPlayChecked(autoPlay);
+    }
+
     if (fileChanged || (modeChanged && !data->current_ppt_file.empty())) {
         if (fileChanged) data->current_ppt_file = file;
         g_activeSource = data;
@@ -1095,13 +1309,17 @@ static void ppt_destroy(void* data_ptr) {
     delete data;
 }
 
-static void ppt_defaults(obs_data_t* settings) { obs_data_set_default_bool(settings, "live_anim_mode", false); }
+static void ppt_defaults(obs_data_t* settings) {
+    obs_data_set_default_bool(settings, "live_anim_mode", false);
+    obs_data_set_default_bool(settings, "auto_play_video", true);
+}
 
 static obs_properties_t* ppt_properties(void* unused) {
     UNUSED_PARAMETER(unused);
     obs_properties_t* props = obs_properties_create();
     obs_properties_add_path(props, "ppt_file", "File Presentasi (.pptx / .ppt / .pdf)", OBS_PATH_FILE, "Presentation Files (*.pptx *.ppt *.pdf)", NULL);
     obs_properties_add_bool(props, "live_anim_mode", "Live Animation & Video Mode (Khusus .pptx/.ppt beranimasi atau video)");
+    obs_properties_add_bool(props, "auto_play_video", "Auto-Play Video saat berpindah ke slide bervideo");
     return props;
 }
 
@@ -1187,7 +1405,7 @@ bool obs_module_load(void) {
     QMainWindow* mainWin = static_cast<QMainWindow*>(obs_frontend_get_main_window());
     if (mainWin) {
         g_dock = new PptControllerWidget(mainWin);
-        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.2 (vMix Style)", g_dock);
+        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.3 (vMix Style)", g_dock);
     }
 
     g_keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
