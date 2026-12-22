@@ -8,12 +8,16 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-# Cari paket OBS Studio (libobs & obs-frontend-api)
-find_package(libobs REQUIRED)
-find_package(obs-frontend-api REQUIRED)
-
-# Cari Qt6 (OBS Studio 30+ / 33.x menggunakan Qt6)
+# Cari Qt6 (Core, Gui, Widgets)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+
+# Path SDK OBS manual sesuai setup GitHub Actions
+set(OBS_BIN_DIR "C:/obs-sdk/obs-bin/bin/64bit" CACHE PATH "Path to obs.lib and obs-frontend-api.lib")
+set(OBS_INCLUDE_DIRS
+    "C:/obs-sdk/obs-studio/libobs"
+    "C:/obs-sdk/obs-studio/UI/obs-frontend-api"
+    "C:/obs-sdk/obs-studio/frontend/api"
+)
 
 add_library(${CMAKE_PROJECT_NAME} MODULE
     src/plugin-main.cpp
@@ -21,11 +25,12 @@ add_library(${CMAKE_PROJECT_NAME} MODULE
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${OBS_INCLUDE_DIRS}
 )
 
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE
-    OBS::libobs
-    OBS::obs-frontend-api
+    "${OBS_BIN_DIR}/obs.lib"
+    "${OBS_BIN_DIR}/obs-frontend-api.lib"
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets
@@ -58,7 +63,6 @@ set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
     OUTPUT_NAME "obs-vmix-ppt"
 )
 
-# Aturan instalasi standar OBS Plugin (Windows)
 install(TARGETS ${CMAKE_PROJECT_NAME}
     RUNTIME DESTINATION "obs-plugins/64bit"
     LIBRARY DESTINATION "obs-plugins/64bit"
