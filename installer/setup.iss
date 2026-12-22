@@ -29,10 +29,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 WelcomeLabel2=Installer ini akan memasang {#MyAppName} v{#MyAppVersion} ke folder instalasi OBS Studio Anda.%n%nPastikan OBS Studio sudah ditutup sebelum melanjutkan.
 
 [Files]
-; Sesuaikan path Source jika output build CMake Anda berada di folder berbeda (mis. build\Release\obs-vmix-ppt.dll)
-Source: "build\Release\{#MyPluginId}.dll"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
+Source: "..\build\{#MyPluginId}.dll"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
 ; Sertakan file locale/data jika folder data tersedia
-; Source: "data\*"; DestDir: "{app}\data\obs-plugins\{#MyPluginId}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Source: "..\data\*"; DestDir: "{app}\data\obs-plugins\{#MyPluginId}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [UninstallDelete]
 Type: files; Name: "{app}\obs-plugins\64bit\{#MyPluginId}.dll"
