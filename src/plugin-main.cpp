@@ -249,7 +249,6 @@ static std::vector<std::string> LoadCachedSlides(const std::wstring& cacheDir) {
     return results;
 }
 
-// Mengekstrak ppt/media/*.mp4 dan memetakannya ke nomor slide
 static void ExtractMediaFromPptx(
     const std::wstring& wPptxPath,
     const std::wstring& cacheDir,
@@ -322,6 +321,9 @@ static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPat
         obs_data_set_bool(settings, "restart_on_activate", false);
         data->video_source = obs_source_create_private("ffmpeg_source", "ppt_embedded_video", settings);
         obs_data_release(settings);
+        if (data->video_source) {
+            obs_source_inc_showing(data->video_source);
+        }
         data->active_video_path = videoPath;
     } else if (data->active_video_path != videoPath) {
         obs_data_t* settings = obs_source_get_settings(data->video_source);
@@ -337,13 +339,11 @@ static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPat
     }
 }
 
-// Mengirimkan tombol panah kiri/kanan ke browser_source Canva
 static void SendCanvaKey(ppt_source_data* data, bool isNext) {
     if (!data) return;
     std::lock_guard<std::mutex> lock(data->browser_mtx);
     if (!data->browser_source) return;
 
-    // Fokus klik tengah agar Canva menerima navigasi keyboard
     struct obs_mouse_event me = {};
     me.x = 960;
     me.y = 540;
@@ -377,6 +377,11 @@ void ppt_load_canva_url(const std::string& url) {
             obs_data_set_bool(settings, "restart_when_active", false);
             g_activeSource->browser_source = obs_source_create_private("browser_source", "canva_presentation_browser", settings);
             obs_data_release(settings);
+
+            // WAJIB agar CEF/Browser Source mulai merender halaman
+            if (g_activeSource->browser_source) {
+                obs_source_inc_showing(g_activeSource->browser_source);
+            }
         } else {
             obs_data_t* settings = obs_source_get_settings(g_activeSource->browser_source);
             obs_data_set_string(settings, "url", url.c_str());
@@ -898,7 +903,6 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     playlistTabLayout->setContentsMargins(6, 6, 6, 6);
     playlistTabLayout->setSpacing(6);
 
-    // Input URL Canva langsung di dalam Dock
     QLabel* canvaLabel = new QLabel("Link URL Presentasi Canva (Public view / Embed link):");
     canvaLabel->setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;");
     QHBoxLayout* canvaRow = new QHBoxLayout();
@@ -1187,8 +1191,16 @@ static void ppt_destroy(void* data_ptr) {
     { std::lock_guard<std::mutex> lock(g_sourcesMtx); g_allSources.erase(std::remove(g_allSources.begin(), g_allSources.end(), data), g_allSources.end()); }
     if (g_activeSource == data) g_activeSource = nullptr;
     StopAndResetVideoSource(data);
-    if (data->video_source) { obs_source_release(data->video_source); data->video_source = nullptr; }
-    if (data->browser_source) { obs_source_release(data->browser_source); data->browser_source = nullptr; }
+    if (data->video_source) {
+        obs_source_dec_showing(data->video_source);
+        obs_source_release(data->video_source);
+        data->video_source = nullptr;
+    }
+    if (data->browser_source) {
+        obs_source_dec_showing(data->browser_source);
+        obs_source_release(data->browser_source);
+        data->browser_source = nullptr;
+    }
     obs_enter_graphics();
     if (data->static_texture) gs_texture_destroy(data->static_texture);
     obs_leave_graphics();
@@ -1213,7 +1225,6 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
     if (data->is_blackout) return;
 
-    // 1. Jika Mode Canva aktif -> render Browser Source langsung
     {
         std::lock_guard<std::mutex> lock(data->browser_mtx);
         if (data->is_canva_mode && data->browser_source) {
@@ -1222,7 +1233,6 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
         }
     }
 
-    // 2. Jika sedang memutar video lokal via ffmpeg_source -> gambar GPU native
     bool renderedVideo = false;
     {
         std::lock_guard<std::mutex> lock(data->video_mtx);
@@ -1232,7 +1242,6 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
         }
     }
 
-    // 3. Jika slide statis biasa -> gambar PNG cache
     if (!renderedVideo && data->static_texture) {
         obs_source_draw(data->static_texture, 0, 0, data->static_cx, data->static_cy, false);
     }
