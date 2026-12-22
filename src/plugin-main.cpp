@@ -149,14 +149,14 @@ struct ppt_source_data {
     uint32_t static_cy = 1080;
 
     // Child Media Source (ffmpeg_source) untuk video lokal .pptx
-    obs_source_t* video_source = nullptr;
+    std::atomic<obs_source_t*> video_source{nullptr};
     std::string active_video_path;
-    bool is_video_playing = false;
+    std::atomic<bool> is_video_playing{false};
     std::mutex video_mtx;
 
     // Status Mode Canva (menggunakan source publik "Canva Live (Auto)")
     std::string canva_url;
-    bool is_canva_mode = false;
+    std::atomic<bool> is_canva_mode{false};
     std::mutex browser_mtx;
 
     std::vector<std::string> slide_paths;
@@ -167,16 +167,17 @@ struct ppt_source_data {
     std::string current_ppt_file;
     uint64_t last_write_time = 0;
     int current_index = 0;
-    bool is_blackout = false;
+    std::atomic<bool> is_blackout{false};
     bool auto_play_video = true;
     bool is_pdf_file = false;
 };
 
 // Callback penerusan audio dari child ffmpeg_source ke Audio Mixer OBS milik parent source
+// Menggunakan AUDIO_FORMAT_FLOAT_PLANAR dan tanpa mengunci mutex agar aman saat Record dimulai
 static void PptVideoAudioCallback(void* param, obs_source_t* source, const struct audio_data* audio_data, bool muted) {
     UNUSED_PARAMETER(source);
     auto* data = static_cast<ppt_source_data*>(param);
-    if (!data || !data->source || !data->is_video_playing || data->is_blackout || muted || !audio_data) return;
+    if (!data || !data->source || !data->is_video_playing.load() || data->is_blackout.load() || muted || !audio_data) return;
 
     struct obs_source_audio out = {};
     for (int i = 0; i < MAX_AV_PLANES; i++) {
@@ -184,6 +185,7 @@ static void PptVideoAudioCallback(void* param, obs_source_t* source, const struc
     }
     out.frames = audio_data->frames;
     out.timestamp = audio_data->timestamp;
+    out.format = AUDIO_FORMAT_FLOAT_PLANAR;
 
     audio_t* obs_audio = obs_get_audio();
     if (obs_audio) {
@@ -191,7 +193,6 @@ static void PptVideoAudioCallback(void* param, obs_source_t* source, const struc
         if (info) {
             out.samples_per_sec = info->samples_per_sec;
             out.speakers = info->speakers;
-            out.format = info->format;
         }
     }
     obs_source_output_audio(data->source, &out);
@@ -218,15 +219,14 @@ static void SetCanvaPublicSourceVisible(bool visible, const std::string& urlToLo
             obs_data_set_int(settings, "height", 1080);
             obs_data_set_bool(settings, "shutdown", false);
             obs_data_set_bool(settings, "restart_when_active", false);
-            // Wajib TRUE agar audio Canva masuk ke Audio Mixer OBS
             obs_data_set_bool(settings, "reroute_audio", true);
 
             browserSrc = obs_source_create("browser_source", CANVA_SOURCE_NAME, settings, nullptr);
             obs_data_release(settings);
 
             if (browserSrc) {
-                // Aktifkan Monitor & Output agar terdengar di speaker/headset DAN masuk ke stream/recording
                 obs_source_set_monitoring_type(browserSrc, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+                obs_source_set_audio_mixers(browserSrc, 0x3F);
             }
         } else {
             obs_data_t* settings = obs_source_get_settings(browserSrc);
@@ -236,6 +236,7 @@ static void SetCanvaPublicSourceVisible(bool visible, const std::string& urlToLo
             obs_data_release(settings);
 
             obs_source_set_monitoring_type(browserSrc, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+            obs_source_set_audio_mixers(browserSrc, 0x3F);
         }
 
         if (browserSrc) {
@@ -249,7 +250,6 @@ static void SetCanvaPublicSourceVisible(bool visible, const std::string& urlToLo
         if (item) {
             obs_sceneitem_set_visible(item, false);
         }
-        // Bisukan audio Canva saat disembunyikan agar suara tidak bocor ke slide lokal
         if (browserSrc) {
             obs_source_set_muted(browserSrc, true);
         }
@@ -392,42 +392,48 @@ static void ExtractMediaFromPptx(
 
 static void StopAndResetVideoSource(ppt_source_data* data) {
     if (!data) return;
+    data->is_video_playing.store(false);
     std::lock_guard<std::mutex> lock(data->video_mtx);
-    data->is_video_playing = false;
-    if (data->video_source) obs_source_media_stop(data->video_source);
+    obs_source_t* vs = data->video_source.load();
+    if (vs) obs_source_media_stop(vs);
 }
 
 static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPath) {
     if (!data || videoPath.empty()) return;
     std::lock_guard<std::mutex> lock(data->video_mtx);
 
-    if (!data->video_source) {
+    obs_source_t* vs = data->video_source.load();
+    if (!vs) {
         obs_data_t* settings = obs_data_create();
         obs_data_set_bool(settings, "is_local_file", true);
         obs_data_set_string(settings, "local_file", videoPath.c_str());
         obs_data_set_bool(settings, "looping", false);
         obs_data_set_bool(settings, "restart_on_activate", false);
-        data->video_source = obs_source_create_private("ffmpeg_source", "ppt_embedded_video", settings);
+        // Nonaktifkan hardware decode agar tidak berebut GPU dengan encoder Record
+        obs_data_set_bool(settings, "hw_decode", false);
+
+        vs = obs_source_create_private("ffmpeg_source", "ppt_embedded_video", settings);
         obs_data_release(settings);
-        if (data->video_source) {
-            obs_source_set_monitoring_type(data->video_source, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
-            obs_source_add_audio_capture_callback(data->video_source, PptVideoAudioCallback, data);
-            obs_source_add_active_child(data->source, data->video_source);
-            obs_source_inc_showing(data->video_source);
-            obs_source_inc_active(data->video_source);
+        if (vs) {
+            obs_source_add_audio_capture_callback(vs, PptVideoAudioCallback, data);
+            obs_source_add_active_child(data->source, vs);
+            obs_source_inc_showing(vs);
+            obs_source_inc_active(vs);
+            data->video_source.store(vs);
         }
         data->active_video_path = videoPath;
     } else if (data->active_video_path != videoPath) {
-        obs_data_t* settings = obs_source_get_settings(data->video_source);
+        obs_data_t* settings = obs_source_get_settings(vs);
         obs_data_set_string(settings, "local_file", videoPath.c_str());
-        obs_source_update(data->video_source, settings);
+        obs_data_set_bool(settings, "hw_decode", false);
+        obs_source_update(vs, settings);
         obs_data_release(settings);
         data->active_video_path = videoPath;
     }
 
-    if (data->video_source) {
-        obs_source_media_restart(data->video_source);
-        data->is_video_playing = true;
+    if (vs) {
+        obs_source_media_restart(vs);
+        data->is_video_playing.store(true);
     }
 }
 
@@ -435,24 +441,29 @@ static void SendCanvaKey(bool isNext) {
     obs_source_t* browserSrc = obs_get_source_by_name(CANVA_SOURCE_NAME);
     if (!browserSrc) return;
 
-    // 1. Fokus ke Browser Source
     obs_source_send_focus(browserSrc, true);
 
-    // 2. Klik area tombol panah kanan/kiri Canva
     struct obs_mouse_event me = {};
     me.x = isNext ? 1850 : 70;
     me.y = 540;
     obs_source_send_mouse_click(browserSrc, &me, MOUSE_LEFT, false, 1);
     obs_source_send_mouse_click(browserSrc, &me, MOUSE_LEFT, true, 1);
 
-    // 3. Kirim tombol panah kanan / kiri
-    struct obs_key_event ke = {};
-    ke.native_vkey = isNext ? VK_RIGHT : VK_LEFT;
-    ke.native_scancode = MapVirtualKeyW(ke.native_vkey, MAPVK_VK_TO_VSC);
-    ke.modifiers = 0;
+    QTimer::singleShot(40, [isNext]() {
+        obs_source_t* src = obs_get_source_by_name(CANVA_SOURCE_NAME);
+        if (!src) return;
 
-    obs_source_send_key_click(browserSrc, &ke, false);
-    obs_source_send_key_click(browserSrc, &ke, true);
+        struct obs_key_event ke = {};
+        ke.native_vkey = isNext ? VK_RIGHT : VK_LEFT;
+        ke.native_scancode = MapVirtualKeyW(ke.native_vkey, MAPVK_VK_TO_VSC);
+        ke.modifiers = 0;
+        ke.text = (char*)"";
+
+        obs_source_send_key_click(src, &ke, false);
+        obs_source_send_key_click(src, &ke, true);
+
+        obs_source_release(src);
+    });
 
     obs_source_release(browserSrc);
 }
@@ -464,7 +475,7 @@ void ppt_load_canva_url(const std::string& url) {
     {
         std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
         g_activeSource->canva_url = url;
-        g_activeSource->is_canva_mode = true;
+        g_activeSource->is_canva_mode.store(true);
     }
 
     SetCanvaPublicSourceVisible(true, url);
@@ -482,7 +493,7 @@ void ppt_exit_canva_mode() {
     if (!g_activeSource) return;
     {
         std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
-        g_activeSource->is_canva_mode = false;
+        g_activeSource->is_canva_mode.store(false);
     }
     SetCanvaPublicSourceVisible(false);
 
@@ -495,7 +506,7 @@ void ppt_exit_canva_mode() {
 }
 
 void ppt_video_control(int action) {
-    if (!g_activeSource || g_activeSource->is_pdf_file || g_activeSource->is_canva_mode) return;
+    if (!g_activeSource || g_activeSource->is_pdf_file || g_activeSource->is_canva_mode.load()) return;
 
     std::string targetVideo;
     {
@@ -511,8 +522,9 @@ void ppt_video_control(int action) {
         bool needRestart = false;
         {
             std::lock_guard<std::mutex> lock(g_activeSource->video_mtx);
-            if (g_activeSource->video_source && g_activeSource->active_video_path == targetVideo && g_activeSource->is_video_playing) {
-                obs_source_media_play_pause(g_activeSource->video_source, false);
+            obs_source_t* vs = g_activeSource->video_source.load();
+            if (vs && g_activeSource->active_video_path == targetVideo && g_activeSource->is_video_playing.load()) {
+                obs_source_media_play_pause(vs, false);
             } else {
                 needRestart = true;
             }
@@ -520,7 +532,8 @@ void ppt_video_control(int action) {
         if (needRestart) PlayVideoForSlide(g_activeSource, targetVideo);
     } else if (action == 1) {
         std::lock_guard<std::mutex> lock(g_activeSource->video_mtx);
-        if (g_activeSource->video_source) obs_source_media_play_pause(g_activeSource->video_source, true);
+        obs_source_t* vs = g_activeSource->video_source.load();
+        if (vs) obs_source_media_play_pause(vs, true);
     } else if (action == 2) {
         StopAndResetVideoSource(g_activeSource);
     }
@@ -563,8 +576,8 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
     if (!data) return;
     {
         std::lock_guard<std::mutex> lock(data->browser_mtx);
-        if (data->is_canva_mode) {
-            data->is_canva_mode = false;
+        if (data->is_canva_mode.load()) {
+            data->is_canva_mode.store(false);
             SetCanvaPublicSourceVisible(false);
         }
     }
@@ -744,7 +757,7 @@ static std::vector<std::string> ExportPowerPointSlidesCom(const std::wstring& wF
 
 void ppt_next_slide() {
     if (!g_activeSource) return;
-    if (g_activeSource->is_canva_mode) {
+    if (g_activeSource->is_canva_mode.load()) {
         SendCanvaKey(true);
         return;
     }
@@ -755,7 +768,7 @@ void ppt_next_slide() {
 
 void ppt_prev_slide() {
     if (!g_activeSource) return;
-    if (g_activeSource->is_canva_mode) {
+    if (g_activeSource->is_canva_mode.load()) {
         SendCanvaKey(false);
         return;
     }
@@ -841,7 +854,7 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
 
 void ppt_reload_current() {
     if (!g_activeSource) return;
-    if (g_activeSource->is_canva_mode && !g_activeSource->canva_url.empty()) {
+    if (g_activeSource->is_canva_mode.load() && !g_activeSource->canva_url.empty()) {
         ppt_load_canva_url(g_activeSource->canva_url);
     } else {
         PerformPptLoad(g_activeSource, true);
@@ -852,7 +865,7 @@ void ppt_switch_file(const std::string& utf8Path) {
     if (!g_activeSource || utf8Path.empty()) return;
     {
         std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
-        g_activeSource->is_canva_mode = false;
+        g_activeSource->is_canva_mode.store(false);
     }
     SetCanvaPublicSourceVisible(false);
 
@@ -874,7 +887,7 @@ void ppt_clear_active_source() {
     std::lock_guard<std::mutex> slock(g_sourcesMtx);
     for (auto* data : g_allSources) {
         StopAndResetVideoSource(data);
-        { std::lock_guard<std::mutex> block(data->browser_mtx); data->is_canva_mode = false; }
+        { std::lock_guard<std::mutex> block(data->browser_mtx); data->is_canva_mode.store(false); }
         { std::lock_guard<std::mutex> plock(data->paths_mtx); data->slide_paths.clear(); data->slide_has_video.clear(); data->slide_video_paths.clear(); data->current_index = 0; }
         data->current_ppt_file.clear(); data->last_write_time = 0;
         obs_enter_graphics();
@@ -1068,7 +1081,7 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     connect(btnPrev, &QPushButton::clicked, []() { ppt_prev_slide(); });
     connect(btnReload, &QPushButton::clicked, []() { ppt_reload_current(); });
     connect(btnBlackout, &QPushButton::toggled, [this](bool checked) {
-        if (g_activeSource) g_activeSource->is_blackout = checked;
+        if (g_activeSource) g_activeSource->is_blackout.store(checked);
         btnBlackout->setStyleSheet(checked ? "background-color: #7f1d1d; border: 1px solid #ef4444; color: #ffffff;" : "");
     });
     connect(btnPointer, &QPushButton::toggled, [this](bool checked) {
@@ -1079,7 +1092,6 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
             : "background-color: #363a42; border: 1px solid #4b5563; color: #94a3b8;");
     });
 
-    // Tombol "+ Tambah Canva": hanya menyimpan URL ke Playlist (belum mengaktifkan browser_source)
     connect(btnLoadCanva, &QPushButton::clicked, [this]() {
         QString url = canvaUrlInput->text().trimmed();
         if (url.isEmpty()) return;
@@ -1117,7 +1129,6 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     connect(btnClearList, &QPushButton::clicked, [this]() { clearPlaylist(); });
     connect(btnClearCache, &QPushButton::clicked, [this]() { clearAllCache(); });
 
-    // Klik 2x di Playlist: baru aktifkan Canva atau file lokal
     connect(playlistWidget, &QListWidget::itemDoubleClicked, [this](QListWidgetItem* item) {
         if (!item) return;
         QString path = item->data(Qt::UserRole).toString();
@@ -1309,6 +1320,8 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
 static void* ppt_create(obs_data_t* settings, obs_source_t* source) {
     auto* data = new ppt_source_data();
     data->source = source;
+    // Otomatis centang semua Audio Track (Track 1-6 = 0x3F) agar tidak muncul "Unassigned Audio Source"
+    obs_source_set_audio_mixers(source, 0x3F);
     { std::lock_guard<std::mutex> lock(g_sourcesMtx); g_allSources.push_back(data); }
     g_activeSource = data;
     ppt_update(data, settings);
@@ -1320,13 +1333,13 @@ static void ppt_destroy(void* data_ptr) {
     { std::lock_guard<std::mutex> lock(g_sourcesMtx); g_allSources.erase(std::remove(g_allSources.begin(), g_allSources.end(), data), g_allSources.end()); }
     if (g_activeSource == data) g_activeSource = nullptr;
     StopAndResetVideoSource(data);
-    if (data->video_source) {
-        obs_source_remove_audio_capture_callback(data->video_source, PptVideoAudioCallback, data);
-        obs_source_remove_active_child(data->source, data->video_source);
-        obs_source_dec_active(data->video_source);
-        obs_source_dec_showing(data->video_source);
-        obs_source_release(data->video_source);
-        data->video_source = nullptr;
+    obs_source_t* vs = data->video_source.exchange(nullptr);
+    if (vs) {
+        obs_source_remove_audio_capture_callback(vs, PptVideoAudioCallback, data);
+        obs_source_remove_active_child(data->source, vs);
+        obs_source_dec_active(vs);
+        obs_source_dec_showing(vs);
+        obs_source_release(vs);
     }
     obs_enter_graphics();
     if (data->static_texture) gs_texture_destroy(data->static_texture);
@@ -1347,30 +1360,28 @@ static obs_properties_t* ppt_properties(void* unused) {
     return props;
 }
 
+// Render tanpa menahan mutex agar tidak deadlock dengan thread Audio/Record
 static void ppt_render(void* data_ptr, gs_effect_t* effect) {
     UNUSED_PARAMETER(effect);
     auto* data = static_cast<ppt_source_data*>(data_ptr);
-    if (data->is_blackout) return;
+    if (data->is_blackout.load()) return;
 
-    bool renderedVideo = false;
-    {
-        std::lock_guard<std::mutex> lock(data->video_mtx);
-        if (data->is_video_playing && data->video_source) {
-            obs_source_video_render(data->video_source);
-            renderedVideo = true;
-        }
+    obs_source_t* vs = data->video_source.load();
+    if (data->is_video_playing.load() && vs) {
+        obs_source_video_render(vs);
+        return;
     }
 
-    if (!renderedVideo && data->static_texture) {
+    if (data->static_texture) {
         obs_source_draw(data->static_texture, 0, 0, data->static_cx, data->static_cy, false);
     }
 }
 
 static uint32_t ppt_get_width(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
-    std::lock_guard<std::mutex> lock(data->video_mtx);
-    if (data->is_video_playing && data->video_source) {
-        uint32_t vw = obs_source_get_width(data->video_source);
+    obs_source_t* vs = data->video_source.load();
+    if (data->is_video_playing.load() && vs) {
+        uint32_t vw = obs_source_get_width(vs);
         if (vw > 0) return vw;
     }
     return data->static_texture ? data->static_cx : 1920;
@@ -1378,9 +1389,9 @@ static uint32_t ppt_get_width(void* data_ptr) {
 
 static uint32_t ppt_get_height(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
-    std::lock_guard<std::mutex> lock(data->video_mtx);
-    if (data->is_video_playing && data->video_source) {
-        uint32_t vh = obs_source_get_height(data->video_source);
+    obs_source_t* vs = data->video_source.load();
+    if (data->is_video_playing.load() && vs) {
+        uint32_t vh = obs_source_get_height(vs);
         if (vh > 0) return vh;
     }
     return data->static_texture ? data->static_cy : 1080;
@@ -1415,7 +1426,7 @@ bool obs_module_load(void) {
     g_watcherThread = std::thread([]() {
         while (g_watcherRunning) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            if (g_activeSource && !g_activeSource->is_canva_mode && !g_activeSource->current_ppt_file.empty()) {
+            if (g_activeSource && !g_activeSource->is_canva_mode.load() && !g_activeSource->current_ppt_file.empty()) {
                 uint64_t mod = GetFileLastWriteTime(g_activeSource->current_ppt_file);
                 if (mod > 0 && g_activeSource->last_write_time > 0 && mod > g_activeSource->last_write_time) {
                     g_activeSource->last_write_time = mod;
