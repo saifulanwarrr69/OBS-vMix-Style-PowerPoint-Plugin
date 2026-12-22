@@ -38,6 +38,7 @@
 #include <atomic>
 #include <fstream>
 #include <mutex>
+#include <functional>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
@@ -59,6 +60,7 @@ void ppt_next_slide();
 void ppt_prev_slide();
 void ppt_reload_current();
 void ppt_switch_file(const std::string& utf8Path);
+void ppt_clear_active_source();
 
 static void TriggerDebounceNav(bool isNext) {
     uint64_t now = GetTickCount64();
@@ -113,6 +115,7 @@ public:
     void addFileToPlaylist(const QString& filePath, bool autoSave = true);
     void removeSelectedPlaylistItem();
     void clearPlaylist();
+    void clearAllCache();
     void refreshPlaylistUI(const QString& activePath = QString());
     void savePlaylistToDisk();
     void loadPlaylistFromDisk();
@@ -158,6 +161,77 @@ static uint64_t GetFileLastWriteTime(const std::string& utf8Path) {
         return uli.QuadPart;
     }
     return 0;
+}
+
+static std::wstring SanitizeFolderName(const std::wstring& name) {
+    std::wstring clean = name;
+    const std::wstring invalidChars = L"\\/:*?\"<>|";
+    for (wchar_t& ch : clean) {
+        if (invalidChars.find(ch) != std::wstring::npos || ch == L' ') {
+            ch = L'_';
+        }
+    }
+    if (clean.length() > 40) {
+        clean = clean.substr(0, 40);
+    }
+    return clean;
+}
+
+static std::wstring GetCacheDirForFile(const std::string& utf8Path, uint64_t modTime) {
+    wchar_t tempPath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempPath);
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, NULL, 0);
+    std::wstring wFullPath(wlen > 0 ? wlen - 1 : 0, 0);
+    if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, &wFullPath[0], wlen);
+
+    std::wstring baseName = SanitizeFolderName(fs::path(wFullPath).stem().wstring());
+    std::size_t pathHash = std::hash<std::string>{}(utf8Path) % 1000000;
+    std::wstring folderName = baseName + L"_" + std::to_wstring(pathHash);
+
+    std::wstring cacheDir = std::wstring(tempPath) + L"obs_vmix_ppt_cache\\" + folderName;
+
+    // Cek meta.txt: jika file asli sudah diedit (modTime berubah), bersihkan cache lama
+    fs::path metaFile = fs::path(cacheDir) / L"meta.txt";
+    std::string expectedMeta = std::to_string(modTime);
+    if (fs::exists(metaFile)) {
+        std::ifstream ifs(metaFile);
+        std::string savedMeta;
+        std::getline(ifs, savedMeta);
+        ifs.close();
+        if (savedMeta != expectedMeta) {
+            std::error_code ec;
+            fs::remove_all(cacheDir, ec);
+        }
+    }
+
+    fs::create_directories(cacheDir);
+
+    if (!fs::exists(metaFile)) {
+        std::ofstream ofs(metaFile, std::ios::binary);
+        ofs.write(expectedMeta.data(), expectedMeta.size());
+        ofs.close();
+    }
+
+    return cacheDir;
+}
+
+static std::vector<std::string> LoadCachedSlides(const std::wstring& cacheDir) {
+    std::vector<std::string> results;
+    if (!fs::exists(fs::path(cacheDir))) return results;
+
+    for (int i = 1; i <= 500; ++i) {
+        std::wstring wImg = cacheDir + L"\\Slide" + std::to_wstring(i) + L".PNG";
+        if (fs::exists(fs::path(wImg))) {
+            int ulen = WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, NULL, 0, NULL, NULL);
+            std::string uImg(ulen - 1, 0);
+            WideCharToMultiByte(CP_UTF8, 0, wImg.c_str(), -1, &uImg[0], ulen, NULL, NULL);
+            results.push_back(uImg);
+        } else {
+            break;
+        }
+    }
+    return results;
 }
 
 static QPixmap LoadScaledPixmapFast(const std::string& path, int targetW, int targetH) {
@@ -500,8 +574,29 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
     data->is_pdf_file = (ext == L".pdf");
     data->last_write_time = GetFileLastWriteTime(data->current_ppt_file);
 
-    wchar_t tempPath[MAX_PATH]; GetTempPathW(MAX_PATH, tempPath);
-    std::wstring outDir = std::wstring(tempPath) + L"obs_vmix_ppt_" + std::to_wstring(GetTickCount64());
+    std::wstring outDir = GetCacheDirForFile(data->current_ppt_file, data->last_write_time);
+
+    // 1. Cek cache dulu! Jika PNG sudah ada & Live Animation OFF, muat instan tanpa convert ulang
+    auto cachedPaths = LoadCachedSlides(outDir);
+    if (!cachedPaths.empty() && (!data->live_anim_mode || data->is_pdf_file)) {
+        CleanupPowerPointSession(data);
+        {
+            std::lock_guard<std::mutex> lock(data->paths_mtx);
+            data->slide_paths = cachedPaths;
+        }
+        if (savedIndex >= (int)cachedPaths.size()) savedIndex = 0;
+        ppt_goto_slide(data, savedIndex);
+        if (g_dock) {
+            QMetaObject::invokeMethod(g_dock, [cachedPaths, savedIndex]() {
+                g_dock->loadThumbnails(cachedPaths);
+                g_dock->setSelectedIndex(savedIndex);
+                g_dock->updateDualPreview(cachedPaths, savedIndex);
+            }, Qt::QueuedConnection);
+        }
+        return;
+    }
+
+    // 2. Jika belum ada di cache, buat folder dan jalankan convert/render
     fs::create_directories(outDir);
 
     if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->setStatusText("Memuat halaman pertama..."); }, Qt::QueuedConnection);
@@ -553,6 +648,42 @@ void ppt_switch_file(const std::string& utf8Path) {
     }
 }
 
+void ppt_clear_active_source() {
+    g_loadGeneration++;
+
+    std::lock_guard<std::mutex> slock(g_sourcesMtx);
+    for (auto* data : g_allSources) {
+        CleanupPowerPointSession(data);
+        {
+            std::lock_guard<std::mutex> plock(data->paths_mtx);
+            data->slide_paths.clear();
+            data->current_index = 0;
+        }
+        data->current_ppt_file.clear();
+        data->last_write_time = 0;
+
+        obs_enter_graphics();
+        if (data->static_texture) {
+            gs_texture_destroy(data->static_texture);
+            data->static_texture = nullptr;
+        }
+        if (data->live_texture) {
+            gs_texture_destroy(data->live_texture);
+            data->live_texture = nullptr;
+        }
+        obs_leave_graphics();
+    }
+
+    if (g_dock) {
+        g_dock->clearThumbnails();
+        g_dock->activePreviewLabel->clear();
+        g_dock->activePreviewLabel->setText("No Slide");
+        g_dock->nextPreviewLabel->clear();
+        g_dock->nextPreviewLabel->setText("End of Deck");
+        g_dock->setStatusText("Belum ada file PPT / PDF dimuat.");
+    }
+}
+
 static QString GetPlaylistStoragePath() {
     QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
     QDir().mkpath(configDir);
@@ -560,7 +691,6 @@ static QString GetPlaylistStoragePath() {
 }
 
 PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
-    // Styling gelap modern menyerupai mockup v1.2
     this->setStyleSheet(
         "QWidget { background-color: #1e2024; color: #e2e8f0; font-family: 'Segoe UI', sans-serif; font-size: 12px; }"
         "QLabel#statusBar { background-color: #272a30; border: 1px solid #3a3f47; border-radius: 4px; padding: 6px 8px; color: #cbd5e1; }"
@@ -648,12 +778,15 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     QPushButton* btnAddFiles = new QPushButton("+ Tambah File");
     QPushButton* btnDeleteFile = new QPushButton("Delete");
     QPushButton* btnClearList = new QPushButton("Clear List");
+    QPushButton* btnClearCache = new QPushButton("Clear Cache");
     btnAddFiles->setStyleSheet("background-color: #14532d; border: 1px solid #22c55e; color: #4ade80;");
     btnClearList->setStyleSheet("background-color: #450a0a; border: 1px solid #ef4444; color: #f87171;");
+    btnClearCache->setStyleSheet("background-color: #431407; border: 1px solid #f97316; color: #fdba74;");
 
     playlistBtnRow->addWidget(btnAddFiles);
     playlistBtnRow->addWidget(btnDeleteFile);
     playlistBtnRow->addWidget(btnClearList);
+    playlistBtnRow->addWidget(btnClearCache);
 
     playlistTabLayout->addWidget(playlistHint);
     playlistTabLayout->addWidget(playlistWidget);
@@ -737,6 +870,10 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
         clearPlaylist();
     });
 
+    connect(btnClearCache, &QPushButton::clicked, [this]() {
+        clearAllCache();
+    });
+
     connect(playlistWidget, &QListWidget::itemDoubleClicked, [this](QListWidgetItem* item) {
         if (!item) return;
         QString path = item->data(Qt::UserRole).toString();
@@ -776,7 +913,27 @@ void PptControllerWidget::removeSelectedPlaylistItem() {
 void PptControllerWidget::clearPlaylist() {
     savedPlaylist.clear();
     savePlaylistToDisk();
+    ppt_clear_active_source();
     refreshPlaylistUI();
+}
+
+void PptControllerWidget::clearAllCache() {
+    ppt_clear_active_source();
+
+    wchar_t tempPath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempPath);
+    fs::path rootCacheDir = fs::path(tempPath) / L"obs_vmix_ppt_cache";
+
+    std::error_code ec;
+    if (fs::exists(rootCacheDir, ec)) {
+        fs::remove_all(rootCacheDir, ec);
+    }
+
+    if (!ec) {
+        setStatusText("Semua cache slide berhasil dibersihkan.");
+    } else {
+        setStatusText("Sebagian cache tidak dapat dihapus (sedang dipakai).");
+    }
 }
 
 void PptControllerWidget::refreshPlaylistUI(const QString& activePath) {
