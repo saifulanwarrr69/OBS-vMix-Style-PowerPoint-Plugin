@@ -322,7 +322,9 @@ static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPat
         data->video_source = obs_source_create_private("ffmpeg_source", "ppt_embedded_video", settings);
         obs_data_release(settings);
         if (data->video_source) {
+            obs_source_add_active_child(data->source, data->video_source);
             obs_source_inc_showing(data->video_source);
+            obs_source_inc_active(data->video_source);
         }
         data->active_video_path = videoPath;
     } else if (data->active_video_path != videoPath) {
@@ -344,12 +346,17 @@ static void SendCanvaKey(ppt_source_data* data, bool isNext) {
     std::lock_guard<std::mutex> lock(data->browser_mtx);
     if (!data->browser_source) return;
 
+    // 1. Beri fokus eksplisit ke Browser Source agar menerima input keyboard
+    obs_source_send_focus(data->browser_source, true);
+
+    // 2. Klik area tombol panah kanan/kiri Canva agar fokus masuk ke iframe
     struct obs_mouse_event me = {};
-    me.x = 960;
+    me.x = isNext ? 1850 : 70;
     me.y = 540;
     obs_source_send_mouse_click(data->browser_source, &me, MOUSE_LEFT, false, 1);
     obs_source_send_mouse_click(data->browser_source, &me, MOUSE_LEFT, true, 1);
 
+    // 3. Kirim tombol panah kanan / kiri
     struct obs_key_event ke = {};
     ke.native_vkey = isNext ? VK_RIGHT : VK_LEFT;
     ke.native_scancode = MapVirtualKeyW(ke.native_vkey, MAPVK_VK_TO_VSC);
@@ -378,9 +385,11 @@ void ppt_load_canva_url(const std::string& url) {
             g_activeSource->browser_source = obs_source_create_private("browser_source", "canva_presentation_browser", settings);
             obs_data_release(settings);
 
-            // WAJIB agar CEF/Browser Source mulai merender halaman
+            // WAJIB di OBS 33.x agar CEF/Browser Source aktif dan merender halaman
             if (g_activeSource->browser_source) {
+                obs_source_add_active_child(g_activeSource->source, g_activeSource->browser_source);
                 obs_source_inc_showing(g_activeSource->browser_source);
+                obs_source_inc_active(g_activeSource->browser_source);
             }
         } else {
             obs_data_t* settings = obs_source_get_settings(g_activeSource->browser_source);
@@ -1192,11 +1201,15 @@ static void ppt_destroy(void* data_ptr) {
     if (g_activeSource == data) g_activeSource = nullptr;
     StopAndResetVideoSource(data);
     if (data->video_source) {
+        obs_source_remove_active_child(data->source, data->video_source);
+        obs_source_dec_active(data->video_source);
         obs_source_dec_showing(data->video_source);
         obs_source_release(data->video_source);
         data->video_source = nullptr;
     }
     if (data->browser_source) {
+        obs_source_remove_active_child(data->source, data->browser_source);
+        obs_source_dec_active(data->browser_source);
         obs_source_dec_showing(data->browser_source);
         obs_source_release(data->browser_source);
         data->browser_source = nullptr;
