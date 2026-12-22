@@ -50,6 +50,8 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-vmix-ppt", "en-US")
 
 namespace fs = std::filesystem;
 
+static const char* CANVA_SOURCE_NAME = "Canva Live (Auto)";
+
 struct ppt_source_data;
 static ppt_source_data* g_activeSource = nullptr;
 static std::vector<ppt_source_data*> g_allSources;
@@ -152,8 +154,7 @@ struct ppt_source_data {
     bool is_video_playing = false;
     std::mutex video_mtx;
 
-    // Child Browser Source (browser_source) untuk URL presentasi Canva
-    obs_source_t* browser_source = nullptr;
+    // Status Mode Canva (menggunakan source publik "Canva Live (Auto)")
     std::string canva_url;
     bool is_canva_mode = false;
     std::mutex browser_mtx;
@@ -170,6 +171,93 @@ struct ppt_source_data {
     bool auto_play_video = true;
     bool is_pdf_file = false;
 };
+
+// Callback penerusan audio dari child ffmpeg_source ke Audio Mixer OBS milik parent source
+static void PptVideoAudioCallback(void* param, obs_source_t* source, const struct audio_data* audio_data, bool muted) {
+    UNUSED_PARAMETER(source);
+    auto* data = static_cast<ppt_source_data*>(param);
+    if (!data || !data->source || !data->is_video_playing || data->is_blackout || muted || !audio_data) return;
+
+    struct obs_source_audio out = {};
+    for (int i = 0; i < MAX_AV_PLANES; i++) {
+        out.data[i] = audio_data->data[i];
+    }
+    out.frames = audio_data->frames;
+    out.timestamp = audio_data->timestamp;
+
+    audio_t* obs_audio = obs_get_audio();
+    if (obs_audio) {
+        const struct audio_output_info* info = audio_output_get_info(obs_audio);
+        if (info) {
+            out.samples_per_sec = info->samples_per_sec;
+            out.speakers = info->speakers;
+            out.format = info->format;
+        }
+    }
+    obs_source_output_audio(data->source, &out);
+}
+
+static void SetCanvaPublicSourceVisible(bool visible, const std::string& urlToLoad = "") {
+    obs_source_t* sceneSource = obs_frontend_get_current_scene();
+    if (!sceneSource) return;
+
+    obs_scene_t* scene = obs_scene_from_source(sceneSource);
+    if (!scene) {
+        obs_source_release(sceneSource);
+        return;
+    }
+
+    obs_sceneitem_t* item = obs_scene_find_source(scene, CANVA_SOURCE_NAME);
+    obs_source_t* browserSrc = obs_get_source_by_name(CANVA_SOURCE_NAME);
+
+    if (visible && !urlToLoad.empty()) {
+        if (!browserSrc) {
+            obs_data_t* settings = obs_data_create();
+            obs_data_set_string(settings, "url", urlToLoad.c_str());
+            obs_data_set_int(settings, "width", 1920);
+            obs_data_set_int(settings, "height", 1080);
+            obs_data_set_bool(settings, "shutdown", false);
+            obs_data_set_bool(settings, "restart_when_active", false);
+            // Wajib TRUE agar audio Canva masuk ke Audio Mixer OBS
+            obs_data_set_bool(settings, "reroute_audio", true);
+
+            browserSrc = obs_source_create("browser_source", CANVA_SOURCE_NAME, settings, nullptr);
+            obs_data_release(settings);
+
+            if (browserSrc) {
+                // Aktifkan Monitor & Output agar terdengar di speaker/headset DAN masuk ke stream/recording
+                obs_source_set_monitoring_type(browserSrc, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+            }
+        } else {
+            obs_data_t* settings = obs_source_get_settings(browserSrc);
+            obs_data_set_string(settings, "url", urlToLoad.c_str());
+            obs_data_set_bool(settings, "reroute_audio", true);
+            obs_source_update(browserSrc, settings);
+            obs_data_release(settings);
+
+            obs_source_set_monitoring_type(browserSrc, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+        }
+
+        if (browserSrc) {
+            obs_source_set_muted(browserSrc, false);
+            if (!item) item = obs_scene_add(scene, browserSrc);
+        }
+        if (item) {
+            obs_sceneitem_set_visible(item, true);
+        }
+    } else {
+        if (item) {
+            obs_sceneitem_set_visible(item, false);
+        }
+        // Bisukan audio Canva saat disembunyikan agar suara tidak bocor ke slide lokal
+        if (browserSrc) {
+            obs_source_set_muted(browserSrc, true);
+        }
+    }
+
+    if (browserSrc) obs_source_release(browserSrc);
+    obs_source_release(sceneSource);
+}
 
 static uint64_t GetFileLastWriteTime(const std::string& utf8Path) {
     if (utf8Path.empty()) return 0;
@@ -322,6 +410,8 @@ static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPat
         data->video_source = obs_source_create_private("ffmpeg_source", "ppt_embedded_video", settings);
         obs_data_release(settings);
         if (data->video_source) {
+            obs_source_set_monitoring_type(data->video_source, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+            obs_source_add_audio_capture_callback(data->video_source, PptVideoAudioCallback, data);
             obs_source_add_active_child(data->source, data->video_source);
             obs_source_inc_showing(data->video_source);
             obs_source_inc_active(data->video_source);
@@ -341,20 +431,19 @@ static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPat
     }
 }
 
-static void SendCanvaKey(ppt_source_data* data, bool isNext) {
-    if (!data) return;
-    std::lock_guard<std::mutex> lock(data->browser_mtx);
-    if (!data->browser_source) return;
+static void SendCanvaKey(bool isNext) {
+    obs_source_t* browserSrc = obs_get_source_by_name(CANVA_SOURCE_NAME);
+    if (!browserSrc) return;
 
-    // 1. Beri fokus eksplisit ke Browser Source agar menerima input keyboard
-    obs_source_send_focus(data->browser_source, true);
+    // 1. Fokus ke Browser Source
+    obs_source_send_focus(browserSrc, true);
 
-    // 2. Klik area tombol panah kanan/kiri Canva agar fokus masuk ke iframe
+    // 2. Klik area tombol panah kanan/kiri Canva
     struct obs_mouse_event me = {};
     me.x = isNext ? 1850 : 70;
     me.y = 540;
-    obs_source_send_mouse_click(data->browser_source, &me, MOUSE_LEFT, false, 1);
-    obs_source_send_mouse_click(data->browser_source, &me, MOUSE_LEFT, true, 1);
+    obs_source_send_mouse_click(browserSrc, &me, MOUSE_LEFT, false, 1);
+    obs_source_send_mouse_click(browserSrc, &me, MOUSE_LEFT, true, 1);
 
     // 3. Kirim tombol panah kanan / kiri
     struct obs_key_event ke = {};
@@ -362,8 +451,10 @@ static void SendCanvaKey(ppt_source_data* data, bool isNext) {
     ke.native_scancode = MapVirtualKeyW(ke.native_vkey, MAPVK_VK_TO_VSC);
     ke.modifiers = 0;
 
-    obs_source_send_key_click(data->browser_source, &ke, false);
-    obs_source_send_key_click(data->browser_source, &ke, true);
+    obs_source_send_key_click(browserSrc, &ke, false);
+    obs_source_send_key_click(browserSrc, &ke, true);
+
+    obs_source_release(browserSrc);
 }
 
 void ppt_load_canva_url(const std::string& url) {
@@ -374,30 +465,9 @@ void ppt_load_canva_url(const std::string& url) {
         std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
         g_activeSource->canva_url = url;
         g_activeSource->is_canva_mode = true;
-
-        if (!g_activeSource->browser_source) {
-            obs_data_t* settings = obs_data_create();
-            obs_data_set_string(settings, "url", url.c_str());
-            obs_data_set_int(settings, "width", 1920);
-            obs_data_set_int(settings, "height", 1080);
-            obs_data_set_bool(settings, "shutdown", false);
-            obs_data_set_bool(settings, "restart_when_active", false);
-            g_activeSource->browser_source = obs_source_create_private("browser_source", "canva_presentation_browser", settings);
-            obs_data_release(settings);
-
-            // WAJIB di OBS 33.x agar CEF/Browser Source aktif dan merender halaman
-            if (g_activeSource->browser_source) {
-                obs_source_add_active_child(g_activeSource->source, g_activeSource->browser_source);
-                obs_source_inc_showing(g_activeSource->browser_source);
-                obs_source_inc_active(g_activeSource->browser_source);
-            }
-        } else {
-            obs_data_t* settings = obs_source_get_settings(g_activeSource->browser_source);
-            obs_data_set_string(settings, "url", url.c_str());
-            obs_source_update(g_activeSource->browser_source, settings);
-            obs_data_release(settings);
-        }
     }
+
+    SetCanvaPublicSourceVisible(true, url);
 
     obs_data_t* srcSettings = obs_source_get_settings(g_activeSource->source);
     if (srcSettings) {
@@ -414,10 +484,13 @@ void ppt_exit_canva_mode() {
         std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
         g_activeSource->is_canva_mode = false;
     }
+    SetCanvaPublicSourceVisible(false);
+
     if (g_dock) {
         std::lock_guard<std::mutex> plock(g_activeSource->paths_mtx);
         g_dock->updateDualPreview(g_activeSource->slide_paths, g_activeSource->current_index);
         g_dock->setSelectedIndex(g_activeSource->current_index);
+        g_dock->refreshPlaylistUI(QString::fromStdString(g_activeSource->current_ppt_file));
     }
 }
 
@@ -490,7 +563,10 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
     if (!data) return;
     {
         std::lock_guard<std::mutex> lock(data->browser_mtx);
-        data->is_canva_mode = false;
+        if (data->is_canva_mode) {
+            data->is_canva_mode = false;
+            SetCanvaPublicSourceVisible(false);
+        }
     }
     std::string targetPath;
     std::string videoPath;
@@ -669,7 +745,7 @@ static std::vector<std::string> ExportPowerPointSlidesCom(const std::wstring& wF
 void ppt_next_slide() {
     if (!g_activeSource) return;
     if (g_activeSource->is_canva_mode) {
-        SendCanvaKey(g_activeSource, true);
+        SendCanvaKey(true);
         return;
     }
     size_t count = 0; int curIdx = 0;
@@ -680,7 +756,7 @@ void ppt_next_slide() {
 void ppt_prev_slide() {
     if (!g_activeSource) return;
     if (g_activeSource->is_canva_mode) {
-        SendCanvaKey(g_activeSource, false);
+        SendCanvaKey(false);
         return;
     }
     size_t count = 0; int curIdx = 0;
@@ -774,7 +850,12 @@ void ppt_reload_current() {
 
 void ppt_switch_file(const std::string& utf8Path) {
     if (!g_activeSource || utf8Path.empty()) return;
-    { std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx); g_activeSource->is_canva_mode = false; }
+    {
+        std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
+        g_activeSource->is_canva_mode = false;
+    }
+    SetCanvaPublicSourceVisible(false);
+
     obs_data_t* settings = obs_source_get_settings(g_activeSource->source);
     if (settings) {
         obs_data_set_string(settings, "ppt_file", utf8Path.c_str());
@@ -789,6 +870,7 @@ void ppt_switch_file(const std::string& utf8Path) {
 
 void ppt_clear_active_source() {
     g_loadGeneration++;
+    SetCanvaPublicSourceVisible(false);
     std::lock_guard<std::mutex> slock(g_sourcesMtx);
     for (auto* data : g_allSources) {
         StopAndResetVideoSource(data);
@@ -912,19 +994,19 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     playlistTabLayout->setContentsMargins(6, 6, 6, 6);
     playlistTabLayout->setSpacing(6);
 
-    QLabel* canvaLabel = new QLabel("Link URL Presentasi Canva (Public view / Embed link):");
+    QLabel* canvaLabel = new QLabel("Link URL Presentasi Canva (Disimpan ke Playlist dulu):");
     canvaLabel->setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;");
     QHBoxLayout* canvaRow = new QHBoxLayout();
     canvaUrlInput = new QLineEdit();
     canvaUrlInput->setPlaceholderText("https://www.canva.com/design/.../view?embed");
-    QPushButton* btnLoadCanva = new QPushButton("Load URL");
+    QPushButton* btnLoadCanva = new QPushButton("+ Tambah Canva");
     QPushButton* btnExitCanva = new QPushButton("Exit Canva");
     btnLoadCanva->setStyleSheet("background-color: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe;");
     canvaRow->addWidget(canvaUrlInput);
     canvaRow->addWidget(btnLoadCanva);
     canvaRow->addWidget(btnExitCanva);
 
-    QLabel* playlistHint = new QLabel("Klik 2x file lokal di bawah untuk langsung tampilkan ke OBS:");
+    QLabel* playlistHint = new QLabel("Klik 2x item [PPTX/PDF] atau [CANVA] di bawah untuk mengaktifkan di OBS:");
     playlistHint->setStyleSheet("color: #94a3b8; font-size: 11px;");
     playlistWidget = new QListWidget();
 
@@ -997,9 +1079,18 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
             : "background-color: #363a42; border: 1px solid #4b5563; color: #94a3b8;");
     });
 
+    // Tombol "+ Tambah Canva": hanya menyimpan URL ke Playlist (belum mengaktifkan browser_source)
     connect(btnLoadCanva, &QPushButton::clicked, [this]() {
         QString url = canvaUrlInput->text().trimmed();
-        if (!url.isEmpty()) ppt_load_canva_url(url.toStdString());
+        if (url.isEmpty()) return;
+        if (url.contains("canva.com/design/", Qt::CaseInsensitive) &&
+            url.contains("/view", Qt::CaseInsensitive) &&
+            !url.contains("?embed", Qt::CaseInsensitive)) {
+            url += "?embed";
+        }
+        addFileToPlaylist(url, true);
+        canvaUrlInput->clear();
+        setStatusText("Link Canva ditambahkan ke Playlist (belum aktif). Klik 2x di Playlist untuk menampilkan.");
     });
     connect(btnExitCanva, &QPushButton::clicked, []() { ppt_exit_canva_mode(); });
 
@@ -1025,17 +1116,26 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     connect(btnDeleteFile, &QPushButton::clicked, [this]() { removeSelectedPlaylistItem(); });
     connect(btnClearList, &QPushButton::clicked, [this]() { clearPlaylist(); });
     connect(btnClearCache, &QPushButton::clicked, [this]() { clearAllCache(); });
+
+    // Klik 2x di Playlist: baru aktifkan Canva atau file lokal
     connect(playlistWidget, &QListWidget::itemDoubleClicked, [this](QListWidgetItem* item) {
         if (!item) return;
         QString path = item->data(Qt::UserRole).toString();
-        if (!path.isEmpty()) ppt_switch_file(path.toStdString());
+        if (path.isEmpty()) return;
+
+        if (path.startsWith("http://", Qt::CaseInsensitive) || path.startsWith("https://", Qt::CaseInsensitive)) {
+            ppt_load_canva_url(path.toStdString());
+            refreshPlaylistUI(path);
+        } else {
+            ppt_switch_file(path.toStdString());
+        }
     });
 }
 
 void PptControllerWidget::setCanvaModeUI(const QString& url) {
     setVideoBarVisible(false);
     activePreviewLabel->clear();
-    activePreviewLabel->setText("CANVA LIVE\n(Browser Source)");
+    activePreviewLabel->setText("CANVA LIVE\n(Canva Live (Auto))");
     nextPreviewLabel->clear();
     nextPreviewLabel->setText("Use Prev / Next\nor Pointer");
     statusLabel->setText("MODE CANVA AKTIF | " + url.left(50) + "...");
@@ -1051,13 +1151,19 @@ void PptControllerWidget::setAutoPlayChecked(bool checked) {
 }
 
 void PptControllerWidget::addFileToPlaylist(const QString& filePath, bool autoSave) {
-    QString normPath = QDir::fromNativeSeparators(filePath.trimmed());
-    if (normPath.isEmpty()) return;
+    QString raw = filePath.trimmed();
+    if (raw.isEmpty()) return;
+    bool isUrl = raw.startsWith("http://", Qt::CaseInsensitive) || raw.startsWith("https://", Qt::CaseInsensitive);
+    QString normPath = isUrl ? raw : QDir::fromNativeSeparators(raw);
+
     bool exists = false;
     for (const QString& existing : savedPlaylist) {
         if (existing.compare(normPath, Qt::CaseInsensitive) == 0) { exists = true; break; }
     }
-    if (!exists) { savedPlaylist.append(normPath); if (autoSave) savePlaylistToDisk(); }
+    if (!exists) {
+        savedPlaylist.append(normPath);
+        if (autoSave) savePlaylistToDisk();
+    }
     refreshPlaylistUI(normPath);
 }
 
@@ -1086,12 +1192,22 @@ void PptControllerWidget::refreshPlaylistUI(const QString& activePath) {
     QString normActive = QDir::fromNativeSeparators(activePath);
     for (int i = 0; i < savedPlaylist.size(); ++i) {
         const QString& p = savedPlaylist[i];
-        QFileInfo fi(p);
-        bool isCurrent = (!normActive.isEmpty() && p.compare(normActive, Qt::CaseInsensitive) == 0);
-        QListWidgetItem* item = new QListWidgetItem(QString("%1. [%2] %3%4").arg(i + 1).arg(fi.suffix().toUpper()).arg(fi.fileName()).arg(isCurrent ? "   (AKTIF)" : ""));
+        bool isUrl = p.startsWith("http://", Qt::CaseInsensitive) || p.startsWith("https://", Qt::CaseInsensitive);
+        bool isCurrent = (!normActive.isEmpty() && p.compare(normActive, Qt::CaseInsensitive) == 0) ||
+                         (!activePath.isEmpty() && p.compare(activePath, Qt::CaseInsensitive) == 0);
+
+        QString label;
+        if (isUrl) {
+            label = QString("%1. [CANVA] %2%3").arg(i + 1).arg(p.left(45) + (p.length() > 45 ? "..." : "")).arg(isCurrent ? "   (AKTIF)" : "");
+        } else {
+            QFileInfo fi(p);
+            label = QString("%1. [%2] %3%4").arg(i + 1).arg(fi.suffix().toUpper()).arg(fi.fileName()).arg(isCurrent ? "   (AKTIF)" : "");
+        }
+
+        QListWidgetItem* item = new QListWidgetItem(label);
         item->setData(Qt::UserRole, p);
         item->setToolTip(p);
-        if (isCurrent) item->setForeground(QColor("#4ade80"));
+        if (isCurrent) item->setForeground(isUrl ? QColor("#38bdf8") : QColor("#4ade80"));
         playlistWidget->addItem(item);
     }
     tabWidget->setTabText(1, QString("Playlist / Decks (%1)").arg(savedPlaylist.size()));
@@ -1111,7 +1227,11 @@ void PptControllerWidget::loadPlaylistFromDisk() {
     if (doc.isObject()) {
         savedPlaylist.clear();
         for (const QJsonValue& val : doc.object().value("playlist").toArray()) {
-            QString p = val.toString(); if (!p.isEmpty() && QFileInfo::exists(p)) savedPlaylist.append(p);
+            QString p = val.toString().trimmed();
+            bool isUrl = p.startsWith("http://", Qt::CaseInsensitive) || p.startsWith("https://", Qt::CaseInsensitive);
+            if (!p.isEmpty() && (isUrl || QFileInfo::exists(p))) {
+                savedPlaylist.append(p);
+            }
         }
     }
     refreshPlaylistUI();
@@ -1201,18 +1321,12 @@ static void ppt_destroy(void* data_ptr) {
     if (g_activeSource == data) g_activeSource = nullptr;
     StopAndResetVideoSource(data);
     if (data->video_source) {
+        obs_source_remove_audio_capture_callback(data->video_source, PptVideoAudioCallback, data);
         obs_source_remove_active_child(data->source, data->video_source);
         obs_source_dec_active(data->video_source);
         obs_source_dec_showing(data->video_source);
         obs_source_release(data->video_source);
         data->video_source = nullptr;
-    }
-    if (data->browser_source) {
-        obs_source_remove_active_child(data->source, data->browser_source);
-        obs_source_dec_active(data->browser_source);
-        obs_source_dec_showing(data->browser_source);
-        obs_source_release(data->browser_source);
-        data->browser_source = nullptr;
     }
     obs_enter_graphics();
     if (data->static_texture) gs_texture_destroy(data->static_texture);
@@ -1238,14 +1352,6 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
     if (data->is_blackout) return;
 
-    {
-        std::lock_guard<std::mutex> lock(data->browser_mtx);
-        if (data->is_canva_mode && data->browser_source) {
-            obs_source_video_render(data->browser_source);
-            return;
-        }
-    }
-
     bool renderedVideo = false;
     {
         std::lock_guard<std::mutex> lock(data->video_mtx);
@@ -1262,10 +1368,6 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
 
 static uint32_t ppt_get_width(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
-    {
-        std::lock_guard<std::mutex> lock(data->browser_mtx);
-        if (data->is_canva_mode && data->browser_source) return 1920;
-    }
     std::lock_guard<std::mutex> lock(data->video_mtx);
     if (data->is_video_playing && data->video_source) {
         uint32_t vw = obs_source_get_width(data->video_source);
@@ -1276,10 +1378,6 @@ static uint32_t ppt_get_width(void* data_ptr) {
 
 static uint32_t ppt_get_height(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
-    {
-        std::lock_guard<std::mutex> lock(data->browser_mtx);
-        if (data->is_canva_mode && data->browser_source) return 1080;
-    }
     std::lock_guard<std::mutex> lock(data->video_mtx);
     if (data->is_video_playing && data->video_source) {
         uint32_t vh = obs_source_get_height(data->video_source);
@@ -1293,7 +1391,7 @@ static struct obs_source_info ppt_source_info = {};
 bool obs_module_load(void) {
     ppt_source_info.id = "vmix_ppt_source";
     ppt_source_info.type = OBS_SOURCE_TYPE_INPUT;
-    ppt_source_info.output_flags = OBS_SOURCE_VIDEO;
+    ppt_source_info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
     ppt_source_info.get_name = ppt_get_name;
     ppt_source_info.create = ppt_create;
     ppt_source_info.destroy = ppt_destroy;
