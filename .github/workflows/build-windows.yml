@@ -96,4 +96,4 @@ jobs:
           path: |
             build/obs-vmix-ppt.dll
             obs-vmix-ppt-windows-x64.zip
-            installer/Output/obs-vmix-ppt-installer.exe
+            installer/release/*.exe
