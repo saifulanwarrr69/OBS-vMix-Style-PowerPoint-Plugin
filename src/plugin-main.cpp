@@ -7,6 +7,7 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QCheckBox>
+#include <QLineEdit>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -64,6 +65,8 @@ void ppt_next_slide();
 void ppt_prev_slide();
 void ppt_reload_current();
 void ppt_switch_file(const std::string& utf8Path);
+void ppt_load_canva_url(const std::string& url);
+void ppt_exit_canva_mode();
 void ppt_clear_active_source();
 void ppt_video_control(int action); // 0 = Play/Resume, 1 = Pause, 2 = Stop
 
@@ -98,6 +101,7 @@ public:
     QTabWidget* tabWidget;
     QListWidget* thumbnailList;
     QListWidget* playlistWidget;
+    QLineEdit* canvaUrlInput;
     QLabel* statusLabel;
     QLabel* activePreviewLabel;
     QLabel* nextPreviewLabel;
@@ -123,6 +127,7 @@ public:
     void setStatusText(const QString& text);
     void setVideoBarVisible(bool visible);
     void setAutoPlayChecked(bool checked);
+    void setCanvaModeUI(const QString& url);
 
     void addFileToPlaylist(const QString& filePath, bool autoSave = true);
     void removeSelectedPlaylistItem();
@@ -141,15 +146,21 @@ struct ppt_source_data {
     uint32_t static_cx = 1920;
     uint32_t static_cy = 1080;
 
-    // Child Media Source (ffmpeg_source) untuk pemutaran video native 60fps bebas layar hitam
+    // Child Media Source (ffmpeg_source) untuk video lokal .pptx
     obs_source_t* video_source = nullptr;
     std::string active_video_path;
     bool is_video_playing = false;
     std::mutex video_mtx;
 
+    // Child Browser Source (browser_source) untuk URL presentasi Canva
+    obs_source_t* browser_source = nullptr;
+    std::string canva_url;
+    bool is_canva_mode = false;
+    std::mutex browser_mtx;
+
     std::vector<std::string> slide_paths;
     std::vector<bool> slide_has_video;
-    std::vector<std::string> slide_video_paths; // Path file .mp4 hasil ekstrak per slide
+    std::vector<std::string> slide_video_paths;
     std::mutex paths_mtx;
 
     std::string current_ppt_file;
@@ -180,9 +191,7 @@ static std::wstring SanitizeFolderName(const std::wstring& name) {
     std::wstring clean = name;
     const std::wstring invalidChars = L"\\/:*?\"<>|";
     for (wchar_t& ch : clean) {
-        if (invalidChars.find(ch) != std::wstring::npos || ch == L' ') {
-            ch = L'_';
-        }
+        if (invalidChars.find(ch) != std::wstring::npos || ch == L' ') ch = L'_';
     }
     if (clean.length() > 40) clean = clean.substr(0, 40);
     return clean;
@@ -240,7 +249,7 @@ static std::vector<std::string> LoadCachedSlides(const std::wstring& cacheDir) {
     return results;
 }
 
-// Mengekstrak ppt/media/*.mp4 dan memetakannya ke nomor slide dari ppt/slides/_rels/slideN.xml.rels
+// Mengekstrak ppt/media/*.mp4 dan memetakannya ke nomor slide
 static void ExtractMediaFromPptx(
     const std::wstring& wPptxPath,
     const std::wstring& cacheDir,
@@ -253,7 +262,7 @@ static void ExtractMediaFromPptx(
 
     std::wstring ext = fs::path(wPptxPath).extension().wstring();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-    if (ext != L".pptx") return; // Ekstraksi ZIP hanya untuk format modern .pptx
+    if (ext != L".pptx") return;
 
     std::wstring unpackDir = cacheDir + L"\\pptx_unpacked";
     if (!fs::exists(unpackDir + L"\\ppt")) {
@@ -274,7 +283,6 @@ static void ExtractMediaFromPptx(
         }
     }
 
-    // Pindai relasi setiap slide
     QRegularExpression rxMedia(R"re(Target="\.\./media/([^"]+\.(mp4|mov|mkv|wmv|avi|m4v))")re", QRegularExpression::CaseInsensitiveOption);
     for (int s = 1; s <= slideCount; ++s) {
         QString relPath = QString::fromStdWString(unpackDir + L"\\ppt\\slides\\_rels\\slide" + std::to_wstring(s) + L".xml.rels");
@@ -299,9 +307,7 @@ static void StopAndResetVideoSource(ppt_source_data* data) {
     if (!data) return;
     std::lock_guard<std::mutex> lock(data->video_mtx);
     data->is_video_playing = false;
-    if (data->video_source) {
-        obs_source_media_stop(data->video_source);
-    }
+    if (data->video_source) obs_source_media_stop(data->video_source);
 }
 
 static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPath) {
@@ -331,8 +337,78 @@ static void PlayVideoForSlide(ppt_source_data* data, const std::string& videoPat
     }
 }
 
+// Mengirimkan tombol panah kiri/kanan ke browser_source Canva
+static void SendCanvaKey(ppt_source_data* data, bool isNext) {
+    if (!data) return;
+    std::lock_guard<std::mutex> lock(data->browser_mtx);
+    if (!data->browser_source) return;
+
+    // Fokus klik tengah agar Canva menerima navigasi keyboard
+    struct obs_mouse_event me = {};
+    me.x = 960;
+    me.y = 540;
+    obs_source_send_mouse_click(data->browser_source, &me, MOUSE_LEFT, false, 1);
+    obs_source_send_mouse_click(data->browser_source, &me, MOUSE_LEFT, true, 1);
+
+    struct obs_key_event ke = {};
+    ke.native_vkey = isNext ? VK_RIGHT : VK_LEFT;
+    ke.native_scancode = MapVirtualKeyW(ke.native_vkey, MAPVK_VK_TO_VSC);
+    ke.modifiers = 0;
+
+    obs_source_send_key_click(data->browser_source, &ke, false);
+    obs_source_send_key_click(data->browser_source, &ke, true);
+}
+
+void ppt_load_canva_url(const std::string& url) {
+    if (!g_activeSource || url.empty()) return;
+    StopAndResetVideoSource(g_activeSource);
+
+    {
+        std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
+        g_activeSource->canva_url = url;
+        g_activeSource->is_canva_mode = true;
+
+        if (!g_activeSource->browser_source) {
+            obs_data_t* settings = obs_data_create();
+            obs_data_set_string(settings, "url", url.c_str());
+            obs_data_set_int(settings, "width", 1920);
+            obs_data_set_int(settings, "height", 1080);
+            obs_data_set_bool(settings, "shutdown", false);
+            obs_data_set_bool(settings, "restart_when_active", false);
+            g_activeSource->browser_source = obs_source_create_private("browser_source", "canva_presentation_browser", settings);
+            obs_data_release(settings);
+        } else {
+            obs_data_t* settings = obs_source_get_settings(g_activeSource->browser_source);
+            obs_data_set_string(settings, "url", url.c_str());
+            obs_source_update(g_activeSource->browser_source, settings);
+            obs_data_release(settings);
+        }
+    }
+
+    obs_data_t* srcSettings = obs_source_get_settings(g_activeSource->source);
+    if (srcSettings) {
+        obs_data_set_string(srcSettings, "canva_url", url.c_str());
+        obs_data_release(srcSettings);
+    }
+
+    if (g_dock) g_dock->setCanvaModeUI(QString::fromStdString(url));
+}
+
+void ppt_exit_canva_mode() {
+    if (!g_activeSource) return;
+    {
+        std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx);
+        g_activeSource->is_canva_mode = false;
+    }
+    if (g_dock) {
+        std::lock_guard<std::mutex> plock(g_activeSource->paths_mtx);
+        g_dock->updateDualPreview(g_activeSource->slide_paths, g_activeSource->current_index);
+        g_dock->setSelectedIndex(g_activeSource->current_index);
+    }
+}
+
 void ppt_video_control(int action) {
-    if (!g_activeSource || g_activeSource->is_pdf_file) return;
+    if (!g_activeSource || g_activeSource->is_pdf_file || g_activeSource->is_canva_mode) return;
 
     std::string targetVideo;
     {
@@ -344,24 +420,21 @@ void ppt_video_control(int action) {
     }
     if (targetVideo.empty()) return;
 
-    if (action == 0) { // Play / Resume
+    if (action == 0) {
+        bool needRestart = false;
+        {
+            std::lock_guard<std::mutex> lock(g_activeSource->video_mtx);
+            if (g_activeSource->video_source && g_activeSource->active_video_path == targetVideo && g_activeSource->is_video_playing) {
+                obs_source_media_play_pause(g_activeSource->video_source, false);
+            } else {
+                needRestart = true;
+            }
+        }
+        if (needRestart) PlayVideoForSlide(g_activeSource, targetVideo);
+    } else if (action == 1) {
         std::lock_guard<std::mutex> lock(g_activeSource->video_mtx);
-        if (g_activeSource->video_source && g_activeSource->active_video_path == targetVideo && g_activeSource->is_video_playing) {
-            obs_source_media_play_pause(g_activeSource->video_source, false);
-        } else {
-            // Lepas lock sebentar sebelum memanggil PlayVideoForSlide
-        }
-        if (!g_activeSource->video_source || g_activeSource->active_video_path != targetVideo || !g_activeSource->is_video_playing) {
-            g_activeSource->video_mtx.unlock();
-            PlayVideoForSlide(g_activeSource, targetVideo);
-            g_activeSource->video_mtx.lock();
-        }
-    } else if (action == 1) { // Pause
-        std::lock_guard<std::mutex> lock(g_activeSource->video_mtx);
-        if (g_activeSource->video_source) {
-            obs_source_media_play_pause(g_activeSource->video_source, true);
-        }
-    } else if (action == 2) { // Stop
+        if (g_activeSource->video_source) obs_source_media_play_pause(g_activeSource->video_source, true);
+    } else if (action == 2) {
         StopAndResetVideoSource(g_activeSource);
     }
 }
@@ -401,6 +474,10 @@ static HRESULT AutoWrap(int autoType, VARIANT* pvResult, IDispatch* pDisp, LPCOL
 
 static void ppt_goto_slide(ppt_source_data* data, int index) {
     if (!data) return;
+    {
+        std::lock_guard<std::mutex> lock(data->browser_mtx);
+        data->is_canva_mode = false;
+    }
     std::string targetPath;
     std::string videoPath;
     std::vector<std::string> pathsCopy;
@@ -416,10 +493,7 @@ static void ppt_goto_slide(ppt_source_data* data, int index) {
         if (index < (int)data->slide_video_paths.size()) videoPath = data->slide_video_paths[index];
     }
 
-    // Hentikan video lama terlebih dahulu saat berpindah slide
     StopAndResetVideoSource(data);
-
-    // Jika slide baru punya video dan Auto-Play aktif -> langsung putar via ffmpeg_source
     if (hasVideo && !videoPath.empty() && data->auto_play_video) {
         PlayVideoForSlide(data, videoPath);
     }
@@ -484,10 +558,7 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
     PROCESS_INFORMATION pi = {};
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end()); cmdBuf.push_back(L'\0');
 
-    if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->setStatusText("Error: Gagal menjalankan PDF Renderer."); }, Qt::QueuedConnection);
-        return;
-    }
+    if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return;
 
     {
         std::lock_guard<std::mutex> lock(data->paths_mtx);
@@ -514,19 +585,10 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
                 data->slide_has_video.push_back(false);
                 data->slide_video_paths.push_back("");
             }
-
             if (g_dock) QMetaObject::invokeMethod(g_dock, [uImg, idx]() { if (g_dock) g_dock->appendThumbnail(uImg, idx); }, Qt::QueuedConnection);
-
             if (!firstDisplayed && (idx == savedIndex || (savedIndex == 0 && idx == 0))) {
                 firstDisplayed = true;
                 QMetaObject::invokeMethod(qApp, [data, idx]() { ppt_goto_slide(data, idx); }, Qt::QueuedConnection);
-            } else if (firstDisplayed && idx == data->current_index + 1) {
-                QMetaObject::invokeMethod(qApp, [data]() {
-                    if (g_dock && g_activeSource == data) {
-                        std::lock_guard<std::mutex> lock(data->paths_mtx);
-                        g_dock->updateDualPreview(data->slide_paths, data->current_index);
-                    }
-                }, Qt::QueuedConnection);
             }
             nextPage++;
         } else {
@@ -534,9 +596,7 @@ static void RenderPdfProgressive(ppt_source_data* data, const std::wstring& wPdf
             if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0 && !fs::exists(fs::path(wImg))) break;
         }
     }
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
 static std::vector<std::string> ExportPowerPointSlidesCom(const std::wstring& wFilePath, const std::wstring& outDir, std::string& outError) {
@@ -594,6 +654,10 @@ static std::vector<std::string> ExportPowerPointSlidesCom(const std::wstring& wF
 
 void ppt_next_slide() {
     if (!g_activeSource) return;
+    if (g_activeSource->is_canva_mode) {
+        SendCanvaKey(g_activeSource, true);
+        return;
+    }
     size_t count = 0; int curIdx = 0;
     { std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx); count = g_activeSource->slide_paths.size(); curIdx = g_activeSource->current_index; }
     if (count > 0 && curIdx + 1 < (int)count) ppt_goto_slide(g_activeSource, curIdx + 1);
@@ -601,6 +665,10 @@ void ppt_next_slide() {
 
 void ppt_prev_slide() {
     if (!g_activeSource) return;
+    if (g_activeSource->is_canva_mode) {
+        SendCanvaKey(g_activeSource, false);
+        return;
+    }
     size_t count = 0; int curIdx = 0;
     { std::lock_guard<std::mutex> lock(g_activeSource->paths_mtx); count = g_activeSource->slide_paths.size(); curIdx = g_activeSource->current_index; }
     if (count > 0 && curIdx - 1 >= 0) ppt_goto_slide(g_activeSource, curIdx - 1);
@@ -615,9 +683,7 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
 
     if (g_dock) {
         QString qFilePath = QString::fromStdString(data->current_ppt_file);
-        QMetaObject::invokeMethod(g_dock, [qFilePath]() {
-            if (g_dock) g_dock->addFileToPlaylist(qFilePath, true);
-        }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(g_dock, [qFilePath]() { if (g_dock) g_dock->addFileToPlaylist(qFilePath, true); }, Qt::QueuedConnection);
     }
 
     std::string winPathStr = data->current_ppt_file;
@@ -645,69 +711,56 @@ static void PerformPptLoad(ppt_source_data* data, bool preserveSlideIndex) {
             std::vector<std::string> emptyPaths(cachedPaths.size(), "");
             {
                 std::lock_guard<std::mutex> lock(data->paths_mtx);
-                data->slide_paths = cachedPaths;
-                data->slide_has_video = emptyVid;
-                data->slide_video_paths = emptyPaths;
+                data->slide_paths = cachedPaths; data->slide_has_video = emptyVid; data->slide_video_paths = emptyPaths;
             }
             if (savedIndex >= (int)cachedPaths.size()) savedIndex = 0;
             ppt_goto_slide(data, savedIndex);
-            if (g_dock) {
-                QMetaObject::invokeMethod(g_dock, [cachedPaths, emptyVid, savedIndex]() {
-                    g_dock->loadThumbnails(cachedPaths, emptyVid);
-                    g_dock->setSelectedIndex(savedIndex);
-                    g_dock->updateDualPreview(cachedPaths, savedIndex);
-                    g_dock->setVideoBarVisible(false);
-                }, Qt::QueuedConnection);
-            }
+            if (g_dock) QMetaObject::invokeMethod(g_dock, [cachedPaths, emptyVid, savedIndex]() {
+                g_dock->loadThumbnails(cachedPaths, emptyVid); g_dock->setSelectedIndex(savedIndex); g_dock->updateDualPreview(cachedPaths, savedIndex); g_dock->setVideoBarVisible(false);
+            }, Qt::QueuedConnection);
             return;
         }
-        std::thread([data, wFilePath, outDir, savedIndex, gen]() {
-            RenderPdfProgressive(data, wFilePath, outDir, savedIndex, gen);
-        }).detach();
+        std::thread([data, wFilePath, outDir, savedIndex, gen]() { RenderPdfProgressive(data, wFilePath, outDir, savedIndex, gen); }).detach();
         return;
     }
 
-    // PowerPoint (.pptx / .ppt) -> Export PNG (jika belum ada di cache) lalu ekstrak media video
     if (g_dock) QMetaObject::invokeMethod(g_dock, []() { g_dock->setStatusText("Memuat slide & mengekstrak video tertanam..."); }, Qt::QueuedConnection);
-
     std::vector<std::string> paths = LoadCachedSlides(outDir);
     std::string errMsg;
-    if (paths.empty()) {
-        paths = ExportPowerPointSlidesCom(wFilePath, outDir, errMsg);
-    }
+    if (paths.empty()) paths = ExportPowerPointSlidesCom(wFilePath, outDir, errMsg);
 
     if (!paths.empty()) {
         std::vector<bool> hasVideo;
         std::vector<std::string> videoPaths;
         ExtractMediaFromPptx(wFilePath, outDir, (int)paths.size(), hasVideo, videoPaths);
-
         {
             std::lock_guard<std::mutex> lock(data->paths_mtx);
-            data->slide_paths = paths;
-            data->slide_has_video = hasVideo;
-            data->slide_video_paths = videoPaths;
+            data->slide_paths = paths; data->slide_has_video = hasVideo; data->slide_video_paths = videoPaths;
         }
         if (savedIndex >= (int)paths.size()) savedIndex = 0;
         ppt_goto_slide(data, savedIndex);
-        if (g_dock) {
-            QMetaObject::invokeMethod(g_dock, [paths, hasVideo, savedIndex]() {
-                g_dock->loadThumbnails(paths, hasVideo);
-                g_dock->setSelectedIndex(savedIndex);
-                g_dock->updateDualPreview(paths, savedIndex);
-                bool curHasVid = (savedIndex < (int)hasVideo.size()) ? hasVideo[savedIndex] : false;
-                g_dock->setVideoBarVisible(curHasVid);
-            }, Qt::QueuedConnection);
-        }
+        if (g_dock) QMetaObject::invokeMethod(g_dock, [paths, hasVideo, savedIndex]() {
+            g_dock->loadThumbnails(paths, hasVideo); g_dock->setSelectedIndex(savedIndex); g_dock->updateDualPreview(paths, savedIndex);
+            g_dock->setVideoBarVisible((savedIndex < (int)hasVideo.size()) ? hasVideo[savedIndex] : false);
+        }, Qt::QueuedConnection);
     } else if (g_dock) {
         QString qErr = QString::fromStdString(errMsg);
         QMetaObject::invokeMethod(g_dock, [qErr]() { g_dock->setStatusText("Error: " + qErr); }, Qt::QueuedConnection);
     }
 }
 
-void ppt_reload_current() { if (g_activeSource) PerformPptLoad(g_activeSource, true); }
+void ppt_reload_current() {
+    if (!g_activeSource) return;
+    if (g_activeSource->is_canva_mode && !g_activeSource->canva_url.empty()) {
+        ppt_load_canva_url(g_activeSource->canva_url);
+    } else {
+        PerformPptLoad(g_activeSource, true);
+    }
+}
 
 void ppt_switch_file(const std::string& utf8Path) {
     if (!g_activeSource || utf8Path.empty()) return;
+    { std::lock_guard<std::mutex> lock(g_activeSource->browser_mtx); g_activeSource->is_canva_mode = false; }
     obs_data_t* settings = obs_source_get_settings(g_activeSource->source);
     if (settings) {
         obs_data_set_string(settings, "ppt_file", utf8Path.c_str());
@@ -725,26 +778,17 @@ void ppt_clear_active_source() {
     std::lock_guard<std::mutex> slock(g_sourcesMtx);
     for (auto* data : g_allSources) {
         StopAndResetVideoSource(data);
-        {
-            std::lock_guard<std::mutex> plock(data->paths_mtx);
-            data->slide_paths.clear();
-            data->slide_has_video.clear();
-            data->slide_video_paths.clear();
-            data->current_index = 0;
-        }
-        data->current_ppt_file.clear();
-        data->last_write_time = 0;
+        { std::lock_guard<std::mutex> block(data->browser_mtx); data->is_canva_mode = false; }
+        { std::lock_guard<std::mutex> plock(data->paths_mtx); data->slide_paths.clear(); data->slide_has_video.clear(); data->slide_video_paths.clear(); data->current_index = 0; }
+        data->current_ppt_file.clear(); data->last_write_time = 0;
         obs_enter_graphics();
         if (data->static_texture) { gs_texture_destroy(data->static_texture); data->static_texture = nullptr; }
         obs_leave_graphics();
     }
     if (g_dock) {
-        g_dock->clearThumbnails();
-        g_dock->setVideoBarVisible(false);
-        g_dock->activePreviewLabel->clear();
-        g_dock->activePreviewLabel->setText("No Slide");
-        g_dock->nextPreviewLabel->clear();
-        g_dock->nextPreviewLabel->setText("End of Deck");
+        g_dock->clearThumbnails(); g_dock->setVideoBarVisible(false);
+        g_dock->activePreviewLabel->clear(); g_dock->activePreviewLabel->setText("No Slide");
+        g_dock->nextPreviewLabel->clear(); g_dock->nextPreviewLabel->setText("End of Deck");
         g_dock->setStatusText("Belum ada file PPT / PDF dimuat.");
     }
 }
@@ -759,6 +803,8 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     this->setStyleSheet(
         "QWidget { background-color: #1e2024; color: #e2e8f0; font-family: 'Segoe UI', sans-serif; font-size: 12px; }"
         "QLabel#statusBar { background-color: #272a30; border: 1px solid #3a3f47; border-radius: 4px; padding: 6px 8px; color: #cbd5e1; }"
+        "QLineEdit { background-color: #111317; border: 1px solid #3a3f47; border-radius: 4px; padding: 5px 8px; color: #f8fafc; }"
+        "QLineEdit:focus { border: 1px solid #3b82f6; }"
         "QTabWidget::pane { border: 1px solid #3a3f47; background-color: #1e2024; border-radius: 4px; top: -1px; }"
         "QTabBar::tab { background-color: #272a30; color: #94a3b8; border: 1px solid #3a3f47; padding: 7px 14px; margin-right: 2px; border-top-left-radius: 5px; border-top-right-radius: 5px; font-weight: bold; }"
         "QTabBar::tab:selected { background-color: #1e2024; color: #ffffff; border-bottom-color: #1e2024; }"
@@ -766,10 +812,8 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
         "QListWidget { background-color: #23262b; border: none; outline: none; padding: 4px; }"
         "QListWidget::item { background-color: #2b2f36; border: 2px solid #3a3f47; border-radius: 6px; padding: 4px; margin: 2px; color: #f8fafc; font-weight: bold; }"
         "QListWidget::item:selected { border: 2px solid #3b82f6; background-color: #1e3a8a; color: #ffffff; }"
-        "QListWidget::item:hover:!selected { border: 2px solid #64748b; }"
         "QPushButton { background-color: #363a42; border: 1px solid #4b5563; border-radius: 5px; padding: 7px 10px; font-weight: bold; color: #f1f5f9; }"
         "QPushButton:hover { background-color: #464b55; }"
-        "QPushButton:pressed { background-color: #272a30; }"
         "QCheckBox { spacing: 5px; font-weight: bold; color: #cbd5e1; }"
     );
 
@@ -784,7 +828,7 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     activeCol->setSpacing(4);
     QLabel* activeTitle = new QLabel("ACTIVE (LIVE)");
     activeTitle->setAlignment(Qt::AlignCenter);
-    activeTitle->setStyleSheet("font-weight: bold; color: #ef4444; font-size: 11px; letter-spacing: 0.5px;");
+    activeTitle->setStyleSheet("font-weight: bold; color: #ef4444; font-size: 11px;");
     activePreviewLabel = new QLabel("No Slide");
     activePreviewLabel->setFixedSize(192, 108);
     activePreviewLabel->setAlignment(Qt::AlignCenter);
@@ -796,7 +840,7 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     nextCol->setSpacing(4);
     QLabel* nextTitle = new QLabel("NEXT SLIDE (PREVIEW)");
     nextTitle->setAlignment(Qt::AlignCenter);
-    nextTitle->setStyleSheet("font-weight: bold; color: #22c55e; font-size: 11px; letter-spacing: 0.5px;");
+    nextTitle->setStyleSheet("font-weight: bold; color: #22c55e; font-size: 11px;");
     nextPreviewLabel = new QLabel("End of Deck");
     nextPreviewLabel->setFixedSize(192, 108);
     nextPreviewLabel->setAlignment(Qt::AlignCenter);
@@ -853,7 +897,21 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     QVBoxLayout* playlistTabLayout = new QVBoxLayout(playlistTab);
     playlistTabLayout->setContentsMargins(6, 6, 6, 6);
     playlistTabLayout->setSpacing(6);
-    QLabel* playlistHint = new QLabel("Klik 2x file di bawah untuk langsung tampilkan ke OBS:");
+
+    // Input URL Canva langsung di dalam Dock
+    QLabel* canvaLabel = new QLabel("Link URL Presentasi Canva (Public view / Embed link):");
+    canvaLabel->setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;");
+    QHBoxLayout* canvaRow = new QHBoxLayout();
+    canvaUrlInput = new QLineEdit();
+    canvaUrlInput->setPlaceholderText("https://www.canva.com/design/.../view?embed");
+    QPushButton* btnLoadCanva = new QPushButton("Load URL");
+    QPushButton* btnExitCanva = new QPushButton("Exit Canva");
+    btnLoadCanva->setStyleSheet("background-color: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe;");
+    canvaRow->addWidget(canvaUrlInput);
+    canvaRow->addWidget(btnLoadCanva);
+    canvaRow->addWidget(btnExitCanva);
+
+    QLabel* playlistHint = new QLabel("Klik 2x file lokal di bawah untuk langsung tampilkan ke OBS:");
     playlistHint->setStyleSheet("color: #94a3b8; font-size: 11px;");
     playlistWidget = new QListWidget();
 
@@ -871,6 +929,8 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
     playlistBtnRow->addWidget(btnClearList);
     playlistBtnRow->addWidget(btnClearCache);
 
+    playlistTabLayout->addWidget(canvaLabel);
+    playlistTabLayout->addLayout(canvaRow);
     playlistTabLayout->addWidget(playlistHint);
     playlistTabLayout->addWidget(playlistWidget);
     playlistTabLayout->addLayout(playlistBtnRow);
@@ -924,6 +984,12 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
             : "background-color: #363a42; border: 1px solid #4b5563; color: #94a3b8;");
     });
 
+    connect(btnLoadCanva, &QPushButton::clicked, [this]() {
+        QString url = canvaUrlInput->text().trimmed();
+        if (!url.isEmpty()) ppt_load_canva_url(url.toStdString());
+    });
+    connect(btnExitCanva, &QPushButton::clicked, []() { ppt_exit_canva_mode(); });
+
     connect(btnVideoPlay, &QPushButton::clicked, []() { ppt_video_control(0); });
     connect(btnVideoPause, &QPushButton::clicked, []() { ppt_video_control(1); });
     connect(btnVideoStop, &QPushButton::clicked, []() { ppt_video_control(2); });
@@ -951,6 +1017,15 @@ PptControllerWidget::PptControllerWidget(QWidget* parent) : QWidget(parent) {
         QString path = item->data(Qt::UserRole).toString();
         if (!path.isEmpty()) ppt_switch_file(path.toStdString());
     });
+}
+
+void PptControllerWidget::setCanvaModeUI(const QString& url) {
+    setVideoBarVisible(false);
+    activePreviewLabel->clear();
+    activePreviewLabel->setText("CANVA LIVE\n(Browser Source)");
+    nextPreviewLabel->clear();
+    nextPreviewLabel->setText("Use Prev / Next\nor Pointer");
+    statusLabel->setText("MODE CANVA AKTIF | " + url.left(50) + "...");
 }
 
 void PptControllerWidget::setVideoBarVisible(bool visible) { if (videoControlBar) videoControlBar->setVisible(visible); }
@@ -1081,6 +1156,7 @@ static const char* ppt_get_name(void* unused) { UNUSED_PARAMETER(unused); return
 static void ppt_update(void* data_ptr, obs_data_t* settings) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
     const char* file = obs_data_get_string(settings, "ppt_file");
+    const char* canvaUrl = obs_data_get_string(settings, "canva_url");
     bool autoPlay = obs_data_get_bool(settings, "auto_play_video");
     bool fileChanged = (file && *file && data->current_ppt_file != file);
     data->auto_play_video = autoPlay;
@@ -1090,6 +1166,10 @@ static void ppt_update(void* data_ptr, obs_data_t* settings) {
         data->current_ppt_file = file;
         g_activeSource = data;
         PerformPptLoad(data, false);
+    }
+    if (canvaUrl && *canvaUrl && data->canva_url != canvaUrl) {
+        data->canva_url = canvaUrl;
+        if (g_dock && g_activeSource == data) g_dock->canvaUrlInput->setText(QString::fromUtf8(canvaUrl));
     }
 }
 
@@ -1108,18 +1188,22 @@ static void ppt_destroy(void* data_ptr) {
     if (g_activeSource == data) g_activeSource = nullptr;
     StopAndResetVideoSource(data);
     if (data->video_source) { obs_source_release(data->video_source); data->video_source = nullptr; }
+    if (data->browser_source) { obs_source_release(data->browser_source); data->browser_source = nullptr; }
     obs_enter_graphics();
     if (data->static_texture) gs_texture_destroy(data->static_texture);
     obs_leave_graphics();
     delete data;
 }
 
-static void ppt_defaults(obs_data_t* settings) { obs_data_set_default_bool(settings, "auto_play_video", true); }
+static void ppt_defaults(obs_data_t* settings) {
+    obs_data_set_default_bool(settings, "auto_play_video", true);
+}
 
 static obs_properties_t* ppt_properties(void* unused) {
     UNUSED_PARAMETER(unused);
     obs_properties_t* props = obs_properties_create();
-    obs_properties_add_path(props, "ppt_file", "File Presentasi (.pptx / .ppt / .pdf)", OBS_PATH_FILE, "Presentation Files (*.pptx *.ppt *.pdf)", NULL);
+    obs_properties_add_path(props, "ppt_file", "File Presentasi Lokal (.pptx / .ppt / .pdf)", OBS_PATH_FILE, "Presentation Files (*.pptx *.ppt *.pdf)", NULL);
+    obs_properties_add_text(props, "canva_url", "Link URL Canva (Opsional)", OBS_TEXT_DEFAULT);
     obs_properties_add_bool(props, "auto_play_video", "Auto-Play Video tertanam saat berpindah slide");
     return props;
 }
@@ -1129,7 +1213,16 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
     if (data->is_blackout) return;
 
-    // Jika sedang memutar video lokal via ffmpeg_source -> gambar langsung video GPU native (bebas layar hitam)
+    // 1. Jika Mode Canva aktif -> render Browser Source langsung
+    {
+        std::lock_guard<std::mutex> lock(data->browser_mtx);
+        if (data->is_canva_mode && data->browser_source) {
+            obs_source_video_render(data->browser_source);
+            return;
+        }
+    }
+
+    // 2. Jika sedang memutar video lokal via ffmpeg_source -> gambar GPU native
     bool renderedVideo = false;
     {
         std::lock_guard<std::mutex> lock(data->video_mtx);
@@ -1139,6 +1232,7 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
         }
     }
 
+    // 3. Jika slide statis biasa -> gambar PNG cache
     if (!renderedVideo && data->static_texture) {
         obs_source_draw(data->static_texture, 0, 0, data->static_cx, data->static_cy, false);
     }
@@ -1146,6 +1240,10 @@ static void ppt_render(void* data_ptr, gs_effect_t* effect) {
 
 static uint32_t ppt_get_width(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
+    {
+        std::lock_guard<std::mutex> lock(data->browser_mtx);
+        if (data->is_canva_mode && data->browser_source) return 1920;
+    }
     std::lock_guard<std::mutex> lock(data->video_mtx);
     if (data->is_video_playing && data->video_source) {
         uint32_t vw = obs_source_get_width(data->video_source);
@@ -1156,6 +1254,10 @@ static uint32_t ppt_get_width(void* data_ptr) {
 
 static uint32_t ppt_get_height(void* data_ptr) {
     auto* data = static_cast<ppt_source_data*>(data_ptr);
+    {
+        std::lock_guard<std::mutex> lock(data->browser_mtx);
+        if (data->is_canva_mode && data->browser_source) return 1080;
+    }
     std::lock_guard<std::mutex> lock(data->video_mtx);
     if (data->is_video_playing && data->video_source) {
         uint32_t vh = obs_source_get_height(data->video_source);
@@ -1184,7 +1286,7 @@ bool obs_module_load(void) {
     QMainWindow* mainWin = static_cast<QMainWindow*>(obs_frontend_get_main_window());
     if (mainWin) {
         g_dock = new PptControllerWidget(mainWin);
-        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.4 (vMix Style)", g_dock);
+        obs_frontend_add_dock_by_id("vmix_ppt_dock", "PPT & PDF Controller v1.5 (vMix Style)", g_dock);
     }
 
     g_keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
@@ -1193,7 +1295,7 @@ bool obs_module_load(void) {
     g_watcherThread = std::thread([]() {
         while (g_watcherRunning) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            if (g_activeSource && !g_activeSource->current_ppt_file.empty()) {
+            if (g_activeSource && !g_activeSource->is_canva_mode && !g_activeSource->current_ppt_file.empty()) {
                 uint64_t mod = GetFileLastWriteTime(g_activeSource->current_ppt_file);
                 if (mod > 0 && g_activeSource->last_write_time > 0 && mod > g_activeSource->last_write_time) {
                     g_activeSource->last_write_time = mod;
